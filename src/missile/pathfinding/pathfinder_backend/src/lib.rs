@@ -1,4 +1,5 @@
 mod astar;
+mod cfa;
 
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
