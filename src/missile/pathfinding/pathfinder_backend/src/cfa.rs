@@ -30,6 +30,11 @@ pub fn cfa_search (
     let coarse_end = (end.0 / k, end.1 / k);
     let rough_path = astar::search(coarse_dem_slice, coarse_rows, coarse_cols,
                                    &coarse_mx, &coarse_my, coarse_start, coarse_end,heuristic_weight);
+
+    if rough_path.is_empty() {
+        Vec::new()
+    }
+}
     // record which block is allowed, so we can request from npy
     let mut allowed_block = vec![false; coarse_rows * coarse_cols];
 
@@ -42,8 +47,7 @@ pub fn cfa_search (
         } else {
             allowed_block[r1 * coarse_cols + c2] = true;
             allowed_block[r2 * coarse_cols + c1] = true;
-            return allowed_block
-
         }
 
+    return Vec::new()
 }

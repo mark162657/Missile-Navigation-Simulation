@@ -1,5 +1,8 @@
 # fill_nodata.py — Fill nodata (sea / SRTM void) pixels in a DEM.
 #
+# ! This can also be acted as an compressor that compresses .tif file size 
+# significantly.
+#
 # Why this exists
 # ---------------
 # SRTM leaves oceans and large water bodies (e.g. the Caspian Sea) as nodata
