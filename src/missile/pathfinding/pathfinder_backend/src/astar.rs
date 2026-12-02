@@ -104,7 +104,7 @@ pub fn search(
         max_grade: 0.35,
         turn_45: 0.03,
         turn_90: 0.35,
-        too_sharp: f32::INFINITY,
+        too_sharp: f32::INFINITY
     };
 
     // main pathfinding loop
@@ -263,13 +263,11 @@ fn reconstruct_path(
         let Some(state) = visited.get(&current_idx) else {
             return Vec::new();
         };
-
         let row = current_idx / cols;
         let col = current_idx % cols;
         path.push((row, col));
 
         let dir = state.dir;
-
         if dir == 8 {
             path.reverse();
             return path;
