@@ -86,7 +86,7 @@ def run_plan(
     dem_name: str,
     start_gps,
     target_gps,
-    heuristic_weight: float = 2.0,
+    heuristic_weight: float = 1.1,
     engine: str = DEFAULT_ENGINE,
     downsample_k: int = 4,
 ) -> dict:

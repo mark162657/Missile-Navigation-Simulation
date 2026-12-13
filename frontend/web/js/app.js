@@ -1,16 +1,17 @@
 // Application shell: theme, navigation, screen routing, and the shared mission
 // store that carries a planned route from Planning → Mission → Report.
 
-import { $, $$, el, toast } from "./util.js";
+import { $, $$, toast } from "./util.js";
 import { api } from "./api.js";
+import { createSplitter } from "./splitter.js";
 import { PlanningScreen } from "./planning.js";
 import { MissionScreen } from "./mission.js";
 import { ReportScreen } from "./report.js";
 
 const SCREENS = {
   planning: { name: "Planning", crumb: "Route & mission configuration", ctor: PlanningScreen },
-  mission: { name: "Mission Control", crumb: "Live telemetry & guidance", ctor: MissionScreen },
-  report: { name: "Final Report", crumb: "Post-flight analysis", ctor: ReportScreen },
+  mission: { name: "Mission Control", crumb: "Live telemetry & 3D flight deck", ctor: MissionScreen },
+  report: { name: "Final Report", crumb: "Post-flight debrief & replay", ctor: ReportScreen },
 };
 
 class App {
@@ -72,7 +73,29 @@ class App {
   _initNav() {
     $$(".nav__item").forEach((b) =>
       b.addEventListener("click", () => this.go(b.dataset.screen)));
-    $("#navToggle").addEventListener("click", () => this.appEl.classList.toggle("nav-collapsed"));
+    $("#navToggle").addEventListener("click", () => {
+      this.appEl.classList.toggle("nav-collapsed");
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    });
+
+    // Draggable right edge on the left navigation rail
+    const navEl = $("#nav");
+    if (navEl) {
+      const navSplit = createSplitter({
+        orientation: "vertical",
+        target: document.documentElement,
+        cssVar: "--nav-w",
+        storageKey: "nav-w",
+        defaultVal: 220,
+        unit: "px",
+        min: 164,
+        max: 320,
+        label: "Resize navigation sidebar",
+        onResize: () => window.dispatchEvent(new Event("resize")),
+      });
+      navSplit.classList.add("nav__resizer");
+      navEl.append(navSplit);
+    }
   }
 
   // --- routing --------------------------------------------------------------
@@ -99,48 +122,11 @@ class App {
 
   navigateTo(id) { this.go(id); }
 
-  // --- topbar actions (per-screen) -----------------------------------------
+  // --- topbar actions (per-screen) ------------------------------------------
   setActions(nodes) {
     const host = $("#topbarActions");
     host.replaceChildren();
     [].concat(nodes).filter(Boolean).forEach((n) => host.appendChild(n));
-  }
-
-  // Build a "restore hidden widgets" menu button bound to a workspace.
-  hiddenWidgetsControl(workspace) {
-    const btn = el("button", { class: "btn btn--sm btn--ghost", title: "Show hidden widgets" }, [
-      el("span", { class: "mi", text: "widgets" }), el("span", { text: "Widgets" }),
-    ]);
-    const menu = el("div", {
-      class: "widget-menu",
-      style: { position: "fixed", zIndex: "var(--z-popover)", display: "none" },
-    });
-    document.body.appendChild(menu);
-
-    const render = (hidden) => {
-      btn.style.display = hidden.length ? "" : "none";
-      menu.replaceChildren();
-      hidden.forEach((w) => {
-        menu.appendChild(el("button", {
-          class: "btn btn--sm btn--ghost btn--block", onClick: () => { w.show(); close(); },
-        }, [el("span", { class: "mi", text: "add" }), el("span", { text: w.spec.title })]));
-      });
-    };
-    const open = () => {
-      const r = btn.getBoundingClientRect();
-      Object.assign(menu.style, {
-        display: "flex", flexDirection: "column", gap: "2px", top: `${r.bottom + 6}px`, right: `${innerWidth - r.right}px`,
-        background: "var(--surface-2)", border: "1px solid var(--line-2)", borderRadius: "var(--r-sm)",
-        padding: "4px", boxShadow: "var(--shadow-float)", minWidth: "180px",
-      });
-    };
-    const close = () => (menu.style.display = "none");
-    btn.addEventListener("click", (e) => { e.stopPropagation(); menu.style.display === "flex" ? close() : open(); });
-    document.addEventListener("click", close);
-    workspace.on("hidden-change", render);
-    render(workspace.hiddenWidgets());
-    btn._cleanup = () => menu.remove();
-    return btn;
   }
 }
 

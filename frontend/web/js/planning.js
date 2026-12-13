@@ -1,34 +1,41 @@
-// Planning screen: choose a DEM + missile, set launch/target, pick Rust (CFA*)
-// or C++ (A*) pathfinding, tune parameters, and watch the route appear on the
-// map. A successful plan is stored on the app and carried to Mission Control.
+// Planning screen — clean full-bleed split workspace (no draggable widgets).
+// Left: dominant Tactical DEM Map + docked collapsible Pathfinding Console.
+// Right: tabbed Mission Setup Inspector (Route & Engine | Mission & Missile | Terrain).
 
-import { el, $, clear, toast, fmtDist, nf, fmtLat, fmtLon } from "./util.js";
+import { el, clear, toast, fmtDist, nf, fmtLat, fmtLon } from "./util.js";
 import { api } from "./api.js";
-import { Workspace } from "./widgets.js";
+import { createSplitter } from "./splitter.js";
 import { MapPanel } from "./map_panel.js";
 import { terminalPullupGps, MAX_IMPACT_DEG, MIN_IMPACT_DEG, RECOMMENDED_IMPACT_DEG } from "./guidance.js";
 
-const MAX_FLIGHT_TIME_S = 7200; // 2 hr hard ceiling (matches SimulationConfig)
+const MAX_FLIGHT_TIME_S = 7200;
 const K_PRESETS = [2, 4, 8, 16];
 const MIN_K = 1;
 const MAX_K = 256;
+const DEFAULT_WEIGHT = { rust: 1.1, cpp: 2.0 };
 
 const DEFAULTS = {
-  engine: "rust",          // "rust" (CFA*) | "cpp" (A*)
-  downsample_k: 4,         // CFA* coarse-grid downsampling factor k
-  heuristic_weight: 2.0,
+  engine: "rust",
+  downsample_k: 4,
+  heuristic_weight: DEFAULT_WEIGHT.rust, // 1.1 default for Rust CFA*
   impact_angle_deg: -30,
   detonation_radius_m: 25,
   wind_speed_ref_ms: 8,
   wind_from_deg: null,
-  max_flight_time_s: MAX_FLIGHT_TIME_S, // default to the maximum
+  max_flight_time_s: MAX_FLIGHT_TIME_S,
 };
 
 export class PlanningScreen {
   constructor(root, app) {
-    this.root = root; this.app = app;
+    this.root = root;
+    this.app = app;
     this.built = false;
     this.pinMode = "start";
+    this.activeTab = "route";
+    this.consoleCollapsed = false;
+    this._hwCustomized = false;
+    this._demCtrl = null;
+    this._demSeq = 0;
     this.state = {
       dem: null, profile: null,
       start: null, target: null,
@@ -44,21 +51,137 @@ export class PlanningScreen {
     this._refreshActions();
     this.map?.invalidate();
   }
-  deactivate() {}
+  deactivate() {
+    this._demCtrl?.abort();
+  }
 
   _build() {
-    this.ws = new Workspace(this.root);
-    this.ws.grid.classList.add("planning-workspace");
-    // Row 1 (9 rows): Map (8) + Mission Config (4)
-    this._buildMap();
-    this._buildMissionConfig();
-    // Row 2 (6 rows): Pathfinding Engine (5) + Pathfinding Console (7)
-    this._buildPathfinder();
-    this._buildTerminal();
-    // Row 3 (5 rows): Missile Profile (6) + DEM Terrain Profile (6)
-    this._buildMissileConfig();
-    this._buildDemConfig();
+    this.root.replaceChildren();
+
+    // Left stage: huge full-bleed tactical map + docked console strip below
+    this.mapHost = el("div", { class: "plan-map-host" });
+    const expandBtn = el("button", {
+      class: "instr__btn", title: "Toggle fullscreen map", "aria-label": "Toggle fullscreen map",
+      onClick: () => {
+        this.mapHost.classList.toggle("is-fullscreen-pane");
+        requestAnimationFrame(() => this.map?.invalidate());
+      },
+    }, [el("span", { class: "mi", text: "open_in_full" })]);
+
+    this.map = new MapPanel(this.mapHost, {
+      legend: "planning",
+      onClick: (lat, lon) => this._placePin(lat, lon),
+      extraControls: [expandBtn],
+    });
+    this.map.setInfo("<b>Click</b> map to place launch / target");
+
+    // Docked pathfinding console
+    this.term = el("div", { class: "terminal" });
+    this.consoleToggleIcon = el("span", { class: "mi", text: "expand_more" });
+    this.consoleDock = el("section", { class: "plan-console" }, [
+      el("div", { class: "pane-bar" }, [
+        el("span", { class: "mi pane-bar__icon", text: "terminal" }),
+        el("span", { class: "pane-bar__title", text: "Pathfinding Console" }),
+        el("span", { class: "pane-bar__spacer" }),
+        el("button", {
+          type: "button", class: "btn btn--sm btn--ghost", title: "Clear console",
+          onClick: () => this._clearConsole(),
+        }, [el("span", { class: "mi", text: "delete_sweep" }), el("span", { text: "Clear" })]),
+        el("button", {
+          type: "button", class: "btn btn--sm btn--ghost", title: "Toggle console",
+          onClick: () => this._toggleConsole(),
+        }, [this.consoleToggleIcon]),
+      ]),
+      this.term,
+    ]);
+    this._log("[gnc] planning console ready — select endpoints and run pathfinding.", "");
+
+    this.mainCol = el("div", { class: "plan-main" });
+    this.consoleSplit = createSplitter({
+      orientation: "horizontal",
+      target: this.mainCol,
+      cssVar: "--plan-console-h",
+      storageKey: "plan-console-h",
+      defaultVal: 184,
+      unit: "px",
+      min: 76,
+      max: () => Math.max(220, Math.round(this.mainCol.getBoundingClientRect().height * 0.62)),
+      invert: true,
+      label: "Resize map and console",
+      onResize: () => this.map?.invalidate(),
+    });
+    this.mainCol.append(this.mapHost, this.consoleSplit, this.consoleDock);
+
+    // Right inspector: 3 clean tabs so zero controls are buried in stacked widgets
+    const tabDefs = [
+      { id: "route", label: "Route & Engine" },
+      { id: "mission", label: "Mission & Missile" },
+      { id: "terrain", label: "Terrain" },
+    ];
+    this.tabBtns = {};
+    this.tabPanes = {};
+
+    const tabBar = el("div", { class: "inspector-tabs", role: "tablist", "aria-label": "Planning configuration sections" },
+      tabDefs.map((t) => {
+        const b = el("button", {
+          type: "button", class: "inspector-tab", role: "tab",
+          "aria-selected": String(t.id === this.activeTab), text: t.label,
+          onClick: () => this._setTab(t.id),
+        });
+        this.tabBtns[t.id] = b;
+        return b;
+      }),
+    );
+
+    this.tabPanes.route = this._buildRouteTab();
+    this.tabPanes.mission = this._buildMissionTab();
+    this.tabPanes.terrain = this._buildTerrainTab();
+
+    const inspector = el("aside", { class: "plan-inspector" }, [
+      tabBar,
+      el("div", { class: "plan-inspector__body" }, [
+        this.tabPanes.route,
+        this.tabPanes.mission,
+        this.tabPanes.terrain,
+      ]),
+    ]);
+
+    const shell = el("div", { class: "plan-layout" });
+    const inspectorSplit = createSplitter({
+      orientation: "vertical",
+      target: shell,
+      cssVar: "--plan-inspector-w",
+      storageKey: "plan-inspector-w",
+      defaultVal: 416,
+      unit: "px",
+      min: 310,
+      max: () => Math.max(420, Math.round(shell.getBoundingClientRect().width * 0.56)),
+      invert: true,
+      label: "Resize planning sidebar",
+      onResize: () => this.map?.invalidate(),
+    });
+    shell.append(this.mainCol, inspectorSplit, inspector);
+    this.root.append(shell);
+    this._setTab("route");
     this.built = true;
+  }
+
+  _setTab(id) {
+    this.activeTab = id;
+    for (const [k, btn] of Object.entries(this.tabBtns)) {
+      btn.setAttribute("aria-selected", String(k === id));
+    }
+    for (const [k, pane] of Object.entries(this.tabPanes)) {
+      pane.hidden = k !== id;
+    }
+  }
+
+  _toggleConsole() {
+    this.consoleCollapsed = !this.consoleCollapsed;
+    this.mainCol.classList.toggle("is-console-collapsed", this.consoleCollapsed);
+    this.consoleDock.classList.toggle("is-collapsed", this.consoleCollapsed);
+    this.consoleToggleIcon.textContent = this.consoleCollapsed ? "expand_less" : "expand_more";
+    requestAnimationFrame(() => this.map?.invalidate());
   }
 
   _refreshActions() {
@@ -73,205 +196,210 @@ export class PlanningScreen {
       el("span", { text: isRust ? rustLabel : "C++ · A*" }),
     ]);
 
-    const launch = el("button", { class: "btn btn--primary btn--sm", disabled: !this.state.plan, onClick: () => this._launch() }, [
-      el("span", { text: "Proceed to Mission" }), el("span", { class: "mi", text: "arrow_forward" }),
+    const launch = el("button", {
+      class: "btn btn--primary btn--sm", disabled: !this.state.plan,
+      onClick: () => this._launch(),
+    }, [
+      el("span", { text: "Proceed to Mission" }),
+      el("span", { class: "mi", text: "arrow_forward" }),
     ]);
     this.launchBtn = launch;
-    this.app.setActions([engineChip, this.app.hiddenWidgetsControl(this.ws), launch]);
+    this.app.setActions([engineChip, launch]);
   }
 
-  // --- Widgets --------------------------------------------------------------
-  _buildMap() {
-    this.mapWidget = this.ws.add({ id: "plan-map", title: "DEM · Tactical Map", cols: 8, rows: 9, instrument: true, flush: true,
-      build: (body) => {
-        this.map = new MapPanel(body, { legend: "planning", onClick: (lat, lon) => this._placePin(lat, lon) });
-        this.map.setInfo("<b>Click</b> map to place launch / target");
-      } });
+  // --- Inspector Tab 1: Route & Engine --------------------------------------
+  _buildRouteTab() {
+    this.demSelect = select([], (v) => this._selectDem(v));
+    this.demStatusPill = el("span", { class: "pf-pill mono", text: "—" });
+
+    const pinToggle = el("div", { class: "seg seg--full", role: "tablist" }, [
+      segBtn("Launch", true, () => this._setPinMode("start")),
+      segBtn("Target", false, () => this._setPinMode("target")),
+    ]);
+    this.pinToggle = pinToggle;
+
+    this.startFields = gpsFields();
+    this.targetFields = gpsFields();
+    this.startFields.wire(() => this._readFields("start"));
+    this.targetFields.wire(() => this._readFields("target"));
+
+    // Engine selector cards
+    this.engineCards = {
+      rust: this._makeEngineCard("rust", "Rust", "CFA*", "Coarse-to-Fine A*"),
+      cpp: this._makeEngineCard("cpp", "C++", "A*", "Legacy full-grid A*"),
+    };
+    const enginePicker = el("div", { class: "engine-picker", role: "group", "aria-label": "Pathfinding engine" }, [
+      this.engineCards.rust.node,
+      this.engineCards.cpp.node,
+    ]);
+    this.engineNotice = el("div", { class: "pf-notice", hidden: true });
+
+    // CFA* downsample factor k
+    this.kInput = el("input", {
+      class: "input pf-k-input", type: "number",
+      min: String(MIN_K), max: String(MAX_K), step: "1",
+      value: String(DEFAULTS.downsample_k), "aria-label": "CFA* downsample factor k",
+    });
+    const commitK = (clampVal) => {
+      if (this.kInput.value === "") return;
+      let k = Math.round(Number(this.kInput.value));
+      if (!Number.isFinite(k)) return;
+      if (clampVal) {
+        k = Math.max(MIN_K, Math.min(MAX_K, k));
+        if (String(k) !== this.kInput.value) this.kInput.value = String(k);
+      } else if (k < MIN_K) return;
+      this._setDownsampleK(k, false);
+    };
+    this.kInput.addEventListener("input", () => commitK(false));
+    this.kInput.addEventListener("change", () => commitK(true));
+
+    this.kPresetBtns = K_PRESETS.map((k) => {
+      const btn = el("button", {
+        type: "button", class: "k-preset", text: `${k}×`,
+        title: `Set downsample factor k = ${k}`,
+        onClick: () => this._setDownsampleK(k, true),
+      });
+      btn.dataset.k = String(k);
+      return btn;
+    });
+    this.kRatioBadge = el("span", { class: "pf-pill mono" });
+    this.coarsePreview = el("div", { class: "pf-coarse-preview mono" });
+    this.cfaPendingHint = el("p", { class: "hint", hidden: true });
+
+    this.kBlock = el("div", { class: "pf-param-card pf-param-card--rust" }, [
+      el("div", { class: "pf-param-card__head" }, [
+        el("span", { class: "label", text: "CFA* Downsample Factor (k)" }),
+        this.kRatioBadge,
+      ]),
+      el("div", { class: "pf-k-row" }, [
+        this.kInput,
+        el("div", { class: "pf-k-presets", role: "group", "aria-label": "Downsample presets" }, this.kPresetBtns),
+      ]),
+      this.coarsePreview,
+      this.cfaPendingHint,
+    ]);
+
+    // Heuristic weight slider (default 1.1 for CFA*)
+    this.hwVal = el("span", { class: "pf-pill mono", text: DEFAULTS.heuristic_weight.toFixed(1) });
+    this.hwTag = el("span", { class: "pf-mode-tag" });
+    this.hwSlider = el("input", {
+      class: "range", type: "range", min: "1", max: "4", step: "0.1",
+      value: String(DEFAULTS.heuristic_weight), "aria-label": "Heuristic weight",
+    });
+    this.hwSlider.addEventListener("input", () => {
+      const v = Number(this.hwSlider.value);
+      this._hwCustomized = true;
+      this.state.config.heuristic_weight = v;
+      this._updateHeuristicReadout(v);
+    });
+    this.pfHint = el("p", { class: "hint" });
+
+    const hwBlock = el("div", { class: "pf-param-card" }, [
+      el("div", { class: "pf-param-card__head" }, [
+        el("span", { class: "label", text: "Heuristic Weight (w)" }),
+        el("div", { style: { display: "flex", alignItems: "center", gap: "6px" } }, [this.hwTag, this.hwVal]),
+      ]),
+      this.hwSlider,
+      this.pfHint,
+    ]);
+
+    // Run button & compact route summary
+    this.planBtn = el("button", { class: "btn btn--primary btn--block pf-run-btn", onClick: () => this._runPlan() }, [
+      el("span", { class: "mi", text: "route" }), el("span", { text: "Run Rust CFA*" }),
+    ]);
+
+    this.planWpts = el("div", { class: "pf-stat__v mono", text: "—" });
+    this.planLen = el("div", { class: "pf-stat__v mono", text: "—" });
+    this.planTime = el("div", { class: "pf-stat__v mono", text: "—" });
+    const summary = el("div", { class: "pf-summary" }, [
+      statCell("Waypoints", this.planWpts),
+      statCell("Route Length", this.planLen),
+      statCell("Solve Time", this.planTime),
+    ]);
+
+    this._updateHeuristicReadout(DEFAULTS.heuristic_weight);
+
+    return el("div", { class: "inspector-pane" }, [
+      el("div", { class: "field" }, [
+        el("div", { class: "pf-param-card__head" }, [
+          el("span", { class: "label", text: "DEM Terrain Tile" }),
+          this.demStatusPill,
+        ]),
+        this.demSelect,
+      ]),
+      subsection("place", "Endpoints"),
+      el("div", { class: "field" }, [el("span", { class: "label", text: "Map click target" }), pinToggle]),
+      el("div", { class: "gps-pair" }, [
+        labeledGps("Launch", this.startFields.node),
+        labeledGps("Target", this.targetFields.node),
+      ]),
+      subsection("memory", "Pathfinding Engine"),
+      el("div", { class: "pf-stack" }, [
+        enginePicker,
+        this.engineNotice,
+        this.kBlock,
+        hwBlock,
+        this.planBtn,
+        summary,
+      ]),
+    ]);
   }
 
-  _buildMissionConfig() {
-    this.ws.add({ id: "plan-config", title: "Mission Configuration", cols: 4, rows: 9,
-      build: (body) => {
-        this.demSelect = select([], (v) => this._selectDem(v));
-        this.profileSelect = select([], (v) => this._selectProfile(v));
+  // --- Inspector Tab 2: Mission & Missile -----------------------------------
+  _buildMissionTab() {
+    this.profileSelect = select([], (v) => this._selectProfile(v));
+    const newProfileBtn = el("button", {
+      type: "button", class: "btn btn--sm btn--ghost", title: "New profile from this one",
+      onClick: () => this._openProfileForm(),
+    }, [el("span", { class: "mi", text: "add" }), el("span", { text: "New" })]);
 
-        const pinToggle = el("div", { class: "seg seg--full", role: "tablist", style: { marginTop: "2px" } }, [
-          segBtn("Launch", true, () => this._setPinMode("start")),
-          segBtn("Target", false, () => this._setPinMode("target")),
-        ]);
-        this.pinToggle = pinToggle;
+    this.missileBody = el("div", { class: "missile-spec-host" });
 
-        this.startFields = gpsFields();
-        this.targetFields = gpsFields();
-        this.startFields.wire(() => this._readFields("start"));
-        this.targetFields.wire(() => this._readFields("target"));
+    this.cfgImpact = numInput(DEFAULTS.impact_angle_deg, (v) => this._onImpactChange(v), { min: -MAX_IMPACT_DEG, max: -MIN_IMPACT_DEG });
+    this.cfgDeton = numInput(DEFAULTS.detonation_radius_m, (v) => (this.state.config.detonation_radius_m = v));
+    this.cfgWind = numInput(DEFAULTS.wind_speed_ref_ms, (v) => (this.state.config.wind_speed_ref_ms = v));
+    this.cfgWindDir = textInput("auto", (v) => (this.state.config.wind_from_deg = v === "" ? null : Number(v)));
+    this.cfgMaxDur = numInput(DEFAULTS.max_flight_time_s, (v) => (this.state.config.max_flight_time_s = v), { min: 1, max: MAX_FLIGHT_TIME_S, step: 1 });
 
-        this.cfgImpact = numInput(DEFAULTS.impact_angle_deg, (v) => this._onImpactChange(v), { min: -MAX_IMPACT_DEG, max: -MIN_IMPACT_DEG });
-        this.cfgDeton = numInput(DEFAULTS.detonation_radius_m, (v) => (this.state.config.detonation_radius_m = v));
-        this.cfgWind = numInput(DEFAULTS.wind_speed_ref_ms, (v) => (this.state.config.wind_speed_ref_ms = v));
-        this.cfgWindDir = textInput("auto", (v) => (this.state.config.wind_from_deg = v === "" ? null : Number(v)));
-        this.cfgMaxDur = numInput(DEFAULTS.max_flight_time_s, (v) => (this.state.config.max_flight_time_s = v), { min: 1, max: MAX_FLIGHT_TIME_S, step: 1 });
+    this.impactHint = el("p", { class: "hint", style: { marginTop: "4px" } });
+    this._updateImpactStyle();
 
-        body.append(
-          field("DEM Terrain", this.demSelect),
-          field("Missile Profile", this.profileSelect),
-          subsection("place", "Endpoints"),
-          el("div", { class: "field" }, [el("span", { class: "label", text: "Map click target" }), pinToggle]),
-          labeledGps("Launch", this.startFields.node),
-          labeledGps("Target", this.targetFields.node),
-          el("p", { class: "hint", style: { marginTop: "2px" }, text: "Enter absolute values; N/S and E/W set the hemisphere (positive = N/E)." }),
-          subsection("tune", "Mission Parameters"),
-          formGrid([
-            field("Impact angle °", this.cfgImpact),
-            field("Detonation r (m)", this.cfgDeton),
-            field("Wind (m/s)", this.cfgWind),
-            field("Wind from °", this.cfgWindDir),
-            field("Max duration (s)", this.cfgMaxDur),
-          ]),
-          (this.impactHint = el("p", { class: "hint", style: { marginTop: "4px" } })),
-          el("p", { class: "hint", style: { marginTop: "2px" }, text: `Flight aborts after this limit (max ${MAX_FLIGHT_TIME_S}s).` }),
-        );
-        this._updateImpactStyle();
-      } });
+    return el("div", { class: "inspector-pane" }, [
+      el("div", { class: "field" }, [
+        el("div", { class: "pf-param-card__head" }, [
+          el("span", { class: "label", text: "Missile Profile" }),
+          newProfileBtn,
+        ]),
+        this.profileSelect,
+      ]),
+      this.missileBody,
+      subsection("tune", "Mission Parameters"),
+      formGrid([
+        field("Impact angle °", this.cfgImpact),
+        field("Detonation r (m)", this.cfgDeton),
+        field("Wind (m/s)", this.cfgWind),
+        field("Wind from °", this.cfgWindDir),
+        field("Max duration (s)", this.cfgMaxDur),
+      ]),
+      this.impactHint,
+      el("p", { class: "hint", style: { marginTop: "2px" }, text: `Flight aborts after this limit (max ${MAX_FLIGHT_TIME_S}s).` }),
+    ]);
   }
 
-  _buildPathfinder() {
-    this.ws.add({ id: "plan-pathfinder", title: "Pathfinding Engine", cols: 5, rows: 7,
-      build: (body, widget) => {
-        this.pfWidget = widget;
-
-        // Engine selector cards: Rust (CFA*) vs C++ (A*)
-        this.engineCards = {
-          rust: this._makeEngineCard("rust", "Rust", "CFA*", "Coarse-to-Fine A*"),
-          cpp: this._makeEngineCard("cpp", "C++", "A*", "Legacy full-grid A*"),
-        };
-        const enginePicker = el("div", { class: "engine-picker", role: "group", "aria-label": "Pathfinding engine" }, [
-          this.engineCards.rust.node,
-          this.engineCards.cpp.node,
-        ]);
-
-        this.engineNotice = el("div", { class: "pf-notice", hidden: true });
-
-        // CFA* downsample factor k (Rust-only)
-        this.kInput = el("input", {
-          class: "input pf-k-input",
-          type: "number",
-          min: String(MIN_K),
-          max: String(MAX_K),
-          step: "1",
-          value: String(DEFAULTS.downsample_k),
-          "aria-label": "CFA* downsample factor k",
-        });
-        const commitK = (clampVal) => {
-          if (this.kInput.value === "") return;
-          let k = Math.round(Number(this.kInput.value));
-          if (!Number.isFinite(k)) return;
-          if (clampVal) {
-            k = Math.max(MIN_K, Math.min(MAX_K, k));
-            if (String(k) !== this.kInput.value) this.kInput.value = String(k);
-          } else if (k < MIN_K) {
-            return;
-          }
-          this._setDownsampleK(k, false);
-        };
-        this.kInput.addEventListener("input", () => commitK(false));
-        this.kInput.addEventListener("change", () => commitK(true));
-
-        this.kPresetBtns = K_PRESETS.map((k) => {
-          const btn = el("button", {
-            type: "button",
-            class: "k-preset",
-            text: `${k}×`,
-            title: `Set downsample factor k = ${k}`,
-            onClick: () => this._setDownsampleK(k, true),
-          });
-          btn.dataset.k = String(k);
-          return btn;
-        });
-        this.kRatioBadge = el("span", { class: "pf-pill mono" });
-        this.coarsePreview = el("div", { class: "pf-coarse-preview mono" });
-        this.cfaPendingHint = el("p", { class: "hint", hidden: true });
-
-        this.kBlock = el("div", { class: "pf-param-card pf-param-card--rust" }, [
-          el("div", { class: "pf-param-card__head" }, [
-            el("span", { class: "label", text: "CFA* Downsample Factor (k)" }),
-            this.kRatioBadge,
-          ]),
-          el("div", { class: "pf-k-row" }, [
-            this.kInput,
-            el("div", { class: "pf-k-presets", role: "group", "aria-label": "Downsample presets" }, this.kPresetBtns),
-          ]),
-          this.coarsePreview,
-          this.cfaPendingHint,
-        ]);
-
-        // Heuristic weight slider
-        this.hwVal = el("span", { class: "pf-pill mono", text: DEFAULTS.heuristic_weight.toFixed(1) });
-        this.hwTag = el("span", { class: "pf-mode-tag" });
-        this.hwSlider = el("input", {
-          class: "range",
-          type: "range",
-          min: "1",
-          max: "4",
-          step: "0.1",
-          value: String(DEFAULTS.heuristic_weight),
-          "aria-label": "Heuristic weight",
-        });
-        this.hwSlider.addEventListener("input", () => {
-          const v = Number(this.hwSlider.value);
-          this.state.config.heuristic_weight = v;
-          this._updateHeuristicReadout(v);
-        });
-
-        this.pfHint = el("p", { class: "hint" });
-        const hwBlock = el("div", { class: "pf-param-card" }, [
-          el("div", { class: "pf-param-card__head" }, [
-            el("span", { class: "label", text: "Heuristic Weight (w)" }),
-            el("div", { style: { display: "flex", alignItems: "center", gap: "6px" } }, [this.hwTag, this.hwVal]),
-          ]),
-          this.hwSlider,
-          this.pfHint,
-        ]);
-
-        // Primary action button
-        this.planBtn = el("button", { class: "btn btn--primary btn--block pf-run-btn", onClick: () => this._runPlan() }, [
-          el("span", { class: "mi", text: "route" }), el("span", { text: "Run Rust CFA*" }),
-        ]);
-
-        // Compact 3-stat summary strip
-        this.planWpts = el("div", { class: "pf-stat__v mono", text: "—" });
-        this.planLen = el("div", { class: "pf-stat__v mono", text: "—" });
-        this.planTime = el("div", { class: "pf-stat__v mono", text: "—" });
-        const summary = el("div", { class: "pf-summary" }, [
-          statCell("Waypoints", this.planWpts),
-          statCell("Route Length", this.planLen),
-          statCell("Solve Time", this.planTime),
-        ]);
-
-        body.append(
-          el("div", { class: "pf-stack" }, [
-            enginePicker,
-            this.engineNotice,
-            this.kBlock,
-            hwBlock,
-            this.planBtn,
-            summary,
-          ]),
-        );
-
-        this._updateHeuristicReadout(DEFAULTS.heuristic_weight);
-        this._syncEngineUI();
-      } });
+  // --- Inspector Tab 3: Terrain Info ----------------------------------------
+  _buildTerrainTab() {
+    this.demBody = el("div");
+    this._renderDem();
+    return el("div", { class: "inspector-pane" }, [this.demBody]);
   }
 
+  // --- Engine & CFA* Controls -----------------------------------------------
   _makeEngineCard(id, name, algo, desc) {
     const statusDot = el("span", { class: "engine-card__dot" });
     const statusText = el("span", { class: "engine-card__status-text", text: "Checking" });
     const node = el("button", {
-      type: "button",
-      class: `engine-card engine-card--${id}`,
-      dataset: { engine: id },
-      "aria-pressed": String(this.state.config.engine === id),
+      type: "button", class: `engine-card engine-card--${id}`,
+      dataset: { engine: id }, "aria-pressed": String(this.state.config.engine === id),
       onClick: () => this._selectEngine(id),
     }, [
       el("div", { class: "engine-card__top" }, [
@@ -287,6 +415,12 @@ export class PlanningScreen {
   _selectEngine(engineId) {
     if (this.state.config.engine === engineId) return;
     this.state.config.engine = engineId;
+    if (!this._hwCustomized) {
+      const defW = DEFAULT_WEIGHT[engineId] ?? 1.1;
+      this.state.config.heuristic_weight = defW;
+      if (this.hwSlider) this.hwSlider.value = String(defW);
+      this._updateHeuristicReadout(defW);
+    }
     this._syncEngineUI();
     this._refreshActions();
   }
@@ -305,9 +439,7 @@ export class PlanningScreen {
       this.kRatioBadge.textContent = k === 1 ? "1:1 full res" : `1:${k * k} coarse cells`;
     }
     if (this.kPresetBtns) {
-      this.kPresetBtns.forEach((b) => {
-        b.classList.toggle("is-active", Number(b.dataset.k) === k);
-      });
+      this.kPresetBtns.forEach((b) => b.classList.toggle("is-active", Number(b.dataset.k) === k));
     }
     if (this.coarsePreview) {
       const m = this.state.dem?.meta;
@@ -327,24 +459,17 @@ export class PlanningScreen {
   _updateHeuristicReadout(w) {
     if (this.hwVal) this.hwVal.textContent = w.toFixed(1);
     if (this.hwTag) {
-      this.hwTag.textContent = w <= 1.05 ? "Optimal" : w <= 2.4 ? "Balanced" : "Greedy";
-      this.hwTag.dataset.tone = w <= 1.05 ? "ok" : w <= 2.4 ? "primary" : "warn";
+      this.hwTag.textContent = w <= 1.15 ? "Optimal" : w <= 2.3 ? "Balanced" : "Greedy";
+      this.hwTag.dataset.tone = w <= 1.15 ? "ok" : w <= 2.3 ? "primary" : "warn";
     }
   }
 
   _syncEngineUI() {
-    if (!this.pfWidget) return;
+    if (!this.engineCards) return;
     const engine = this.state.config.engine;
     const isRust = engine === "rust";
     const info = this.app.store.engines?.engines;
 
-    // Header chip
-    this.pfWidget.setMeta(el("span", { class: `chip ${isRust ? "chip--rust" : "chip--cpp"}` }, [
-      el("span", { class: "dot" }),
-      el("span", { text: isRust ? "CFA* · Rust" : "A* · C++" }),
-    ]));
-
-    // Engine cards active & availability states
     for (const id of ["rust", "cpp"]) {
       const card = this.engineCards[id];
       const active = engine === id;
@@ -361,7 +486,6 @@ export class PlanningScreen {
       }
     }
 
-    // Inline availability notice if selected engine is not compiled
     const selectedInfo = info?.[engine];
     if (this.engineNotice) {
       if (selectedInfo && !selectedInfo.available) {
@@ -376,57 +500,24 @@ export class PlanningScreen {
       }
     }
 
-    // Toggle CFA* k block visibility
     if (this.kBlock) this.kBlock.hidden = !isRust;
     const rustInfo = info?.rust;
     const cfaReady = rustInfo ? Boolean(rustInfo.cfa_ready) : true;
     if (this.cfaPendingHint) {
       this.cfaPendingHint.hidden = !isRust || cfaReady;
       if (!cfaReady) {
-        this.cfaPendingHint.textContent = "CFA* downsampling not yet wired in Rust — currently runs full-res Rust A* (k will take effect once CFA* is added).";
+        this.cfaPendingHint.textContent = "CFA* downsampling not yet wired in Rust — currently runs full-res Rust A*.";
       }
     }
     this._updateDownsampleUI();
 
-    // Update heuristic hint copy for engine context
     if (this.pfHint) {
       this.pfHint.textContent = isRust
-        ? (cfaReady
-          ? "CFA* searches a k× downsampled coarse grid first, then refines corridors at full resolution. Heuristic weight biases search speed vs. optimality."
-          : "Rust A* over DEM pixels (CFA* ready when wired). Heuristic weight biases search speed vs. optimality (1.0 = optimal).")
+        ? "CFA* searches a k× downsampled coarse grid first, then refines corridors at full resolution. Default w = 1.1."
         : "Full-resolution C++ A* over DEM pixels. 1.0 guarantees the shortest path; higher values trade optimality for speed.";
     }
 
     if (!this._planning) this._setPlanBtn(false);
-  }
-
-  _buildMissileConfig() {
-    this.ws.add({ id: "plan-missile", title: "Missile Configuration", cols: 6, rows: 5,
-      build: (body, widget) => {
-        this.missileWidget = widget;
-        widget.setMeta(el("button", { class: "btn btn--sm btn--ghost", title: "New profile from this one", onClick: () => this._openProfileForm() }, [el("span", { class: "mi", text: "add" }), el("span", { text: "New" })]));
-        this.missileBody = body; this._renderMissile();
-      } });
-  }
-
-  _buildDemConfig() {
-    this.ws.add({ id: "plan-dem", title: "DEM Terrain Profile", cols: 6, rows: 5,
-      build: (body) => { this.demBody = body; this._renderDem(); } });
-  }
-
-  _buildTerminal() {
-    this.ws.add({ id: "plan-terminal", title: "Pathfinding Console", cols: 7, rows: 7, instrument: false, flush: true,
-      build: (body, widget) => {
-        widget.setMeta(el("button", {
-          class: "btn btn--sm btn--ghost",
-          title: "Clear console output",
-          onClick: () => this._clearConsole(),
-        }, [el("span", { class: "mi", text: "delete_sweep" }), el("span", { text: "Clear" })]));
-
-        this.term = el("div", { class: "terminal" });
-        body.append(this.term);
-        this._log("[gnc] planning console ready — select endpoints and run pathfinding.", "");
-      } });
   }
 
   _clearConsole() {
@@ -435,60 +526,96 @@ export class PlanningScreen {
     this._log("[gnc] console cleared.", "");
   }
 
-  // --- catalog / selection --------------------------------------------------
+  // --- Catalog & Abort-Safe Reliable DEM Switching --------------------------
   _syncCatalog() {
     const dems = this.app.store.dems, profiles = this.app.store.profiles;
     setOptions(this.demSelect, dems.map((d) => ({ value: d.name, label: prettyDem(d.name) })));
     setOptions(this.profileSelect, profiles.map((p) => ({ value: p.name, label: p.name })));
-    // Start with the smallest available tile on every platform. Large merged
-    // DEMs remain selectable, but loading them fully can consume many GiB.
+
     if (dems.length && !this.state.dem) {
       const safest = dems.reduce((a, b) => demPixels(a) <= demPixels(b) ? a : b);
       this._selectDem(safest.name);
     }
     if (profiles.length && !this.state.profile) this._selectProfile(profiles[0].name);
 
-    // Log detected engines once on first sync
     if (!this._loggedEngines && this.app.store.engines?.engines) {
       this._loggedEngines = true;
       const e = this.app.store.engines.engines;
-      const rState = e.rust?.available ? "ready" : "unavailable";
+      const rState = e.rust?.available ? (e.rust.cfa_ready ? "CFA* ready" : "A* ready") : "unavailable";
       const cState = e.cpp?.available ? "ready" : "unavailable";
-      this._log(`[sys] engines detected · Rust CFA* (${rState}) · C++ A* (${cState})`, "");
+      this._log(`[sys] engines detected · Rust (${rState}) · C++ A* (${cState})`, "");
     }
   }
 
   async _selectDem(name) {
     const meta = this.app.store.dems.find((d) => d.name === name);
     if (!meta) return;
+
+    // Abort any in-flight DEM request so rapid dropdown switching never races!
+    this._demCtrl?.abort();
+    const ctrl = new AbortController();
+    this._demCtrl = ctrl;
+    const seq = ++this._demSeq;
+
+    const prevName = this.state.dem?.meta?.name;
     this.demSelect.value = name;
     this.state.dem = { meta, grid: null };
+    if (this.demStatusPill) this.demStatusPill.textContent = "Loading…";
+
+    // Clear stale plan/endpoints when switching to a different DEM bounds
+    if (prevName && prevName !== name) {
+      this.state.plan = null;
+      this.map.setPlan(null);
+      this.map.setPullup(null);
+      this.planWpts.textContent = "—";
+      this.planLen.textContent = "—";
+      this.planTime.textContent = "—";
+      const b = meta.bounds;
+      const inB = (p) => p && p[0] >= b.south && p[0] <= b.north && p[1] >= b.west && p[1] <= b.east;
+      if (this.state.start && !inB(this.state.start)) {
+        this.state.start = null; this.startFields.clear(); this.map.setStart(null);
+      }
+      if (this.state.target && !inB(this.state.target)) {
+        this.state.target = null; this.targetFields.clear(); this.map.setTarget(null);
+      }
+      this._refreshActions();
+    }
+
     this._renderDem();
     this._updateDownsampleUI();
+    this.map.setLoading(true, `Loading ${prettyDem(name)}…`);
+
     try {
-      const grid = await api.demGrid(name);
+      const grid = await api.demGrid(name, 220, ctrl.signal);
+      if (seq !== this._demSeq) return; // superseded by newer switch
       this.state.dem.grid = grid;
       this.map.setDEM(grid);
+      this.map.setLoading(false);
+      if (this.demStatusPill) this.demStatusPill.textContent = `${(demPixels(meta) / 1e6).toFixed(0)}M px`;
       this._renderDem();
-    } catch (e) { toast(`DEM load failed: ${e.message}`, "err"); }
+    } catch (e) {
+      if (e.name === "AbortError" || seq !== this._demSeq) return;
+      this.map.setLoading(false);
+      if (this.demStatusPill) this.demStatusPill.textContent = "Error";
+      this._log(`[error] DEM load failed (${name}): ${e.message}`, "err");
+      toast(`DEM load failed: ${e.message}`, "err");
+    }
   }
 
   _selectProfile(name) {
     this.state.profile = this.app.store.profiles.find((p) => p.name === name) || null;
     this.profileSelect.value = name;
     this._renderMissile();
-    this._refreshPullup(); // engage range depends on cruise speed + max-g
+    this._refreshPullup();
   }
 
-  // --- impact angle / terminal pull-up --------------------------------------
+  // --- Impact angle / pull-up -----------------------------------------------
   _onImpactChange(v) {
     this.state.config.impact_angle_deg = v;
     this._updateImpactStyle();
     this._refreshPullup();
   }
 
-  // Colour the input + hint amber past the recommended angle (still allowed up to
-  // the hard cap the numInput clamps to). Steep dives are energy-marginal.
   _updateImpactStyle() {
     if (!this.cfgImpact) return;
     const v = this.state.config.impact_angle_deg;
@@ -507,8 +634,6 @@ export class PlanningScreen {
     }
   }
 
-  // Recompute where terminal guidance engages and mark it on the map. Cleared
-  // (null) until a route, profile, and target are all available.
   _refreshPullup() {
     if (!this.map) return;
     const b = this.state.profile?.basic;
@@ -519,7 +644,7 @@ export class PlanningScreen {
     this.map.setPullup(this._pullupGps);
   }
 
-  // --- endpoints ------------------------------------------------------------
+  // --- Endpoints ------------------------------------------------------------
   _setPinMode(mode) {
     this.pinMode = mode;
     Array.from(this.pinToggle.children).forEach((b, i) =>
@@ -536,6 +661,8 @@ export class PlanningScreen {
     (which === "start" ? this.startFields : this.targetFields).set(lat, lon, alt);
     if (which === "start") this.map.setStart(this.state.start); else this.map.setTarget(this.state.target);
     if (which === "target") this._refreshPullup();
+    // Auto-advance from Launch -> Target on first placement for smooth UX
+    if (which === "start" && !this.state.target) this._setPinMode("target");
     this._refreshActions();
   }
 
@@ -545,7 +672,7 @@ export class PlanningScreen {
     if (v) { this.state[which] = v; if (which === "start") this.map.setStart(v); else { this.map.setTarget(v); this._refreshPullup(); } }
   }
 
-  // --- rendering panels -----------------------------------------------------
+  // --- Missile & DEM renderers ----------------------------------------------
   _renderMissile() {
     if (!this.missileBody) return;
     clear(this.missileBody);
@@ -568,7 +695,6 @@ export class PlanningScreen {
     ]));
   }
 
-  // Compact profile editor: create a new missile from the selected one.
   _openProfileForm() {
     const base = this.state.profile;
     const b = base?.basic || {};
@@ -641,16 +767,19 @@ export class PlanningScreen {
       kvRow("Longitude", `${m.bounds.west.toFixed(2)}° – ${m.bounds.east.toFixed(2)}°`),
     ];
     if (g) rows.push(kvRow("Elevation", `${nf(g.z_min)} – ${nf(g.z_max)} m`));
-    this.demBody.append(el("div", { class: "dem-spec-grid" }, rows));
+    this.demBody.append(
+      subsection("terrain", "Selected DEM Tile"),
+      el("div", {}, rows),
+    );
     if (isLargeDem(m)) {
       this.demBody.append(el("div", { class: "pf-notice", style: { marginTop: "12px" } }, [
         el("span", { class: "mi", text: "memory" }),
-        el("span", { text: "Large terrain tile (500M+ px): full DEM arrays may require 10+ GiB RAM. Increase CFA* downsample k or use a smaller tile for quick checks." }),
+        el("span", { text: "Large terrain tile (500M+ px): use Rust CFA* with k ≥ 4 for fast corridor search." }),
       ]));
     }
   }
 
-  // --- run ------------------------------------------------------------------
+  // --- Run Plan -------------------------------------------------------------
   async _runPlan() {
     if (this._planning) { this._abortPlan(); return; }
     if (!this.state.dem) return toast("Select a DEM first", "err");
@@ -660,14 +789,14 @@ export class PlanningScreen {
     const isRust = engine === "rust";
     const k = Math.max(MIN_K, Math.min(MAX_K, Math.round(Number(this.state.config.downsample_k) || DEFAULTS.downsample_k)));
     this.state.config.downsample_k = k;
-    const tag = isRust ? "[cfa*]" : "[a*]";
+    const tag = isRust ? (k >= 2 ? "[cfa*]" : "[rust]") : "[a*]";
 
     this._planning = true;
     this._planCtrl = new AbortController();
     this._setPlanBtn(true);
 
     const paramSummary = isRust
-      ? `Rust CFA* · k=${k} · w=${this.state.config.heuristic_weight.toFixed(1)}`
+      ? (k >= 2 ? `Rust CFA* · k=${k} · w=${this.state.config.heuristic_weight.toFixed(1)}` : `Rust A* · k=1 · w=${this.state.config.heuristic_weight.toFixed(1)}`)
       : `C++ A* · w=${this.state.config.heuristic_weight.toFixed(1)}`;
     this._log(`${tag} planning ${prettyDem(this.state.dem.meta.name)} (${paramSummary})`, "");
     this._log(`${tag} launch ${fmtLat(this.state.start[0])} ${fmtLon(this.state.start[1])} → target ${fmtLat(this.state.target[0])} ${fmtLon(this.state.target[1])}`, "");
@@ -710,9 +839,7 @@ export class PlanningScreen {
     }
   }
 
-  _abortPlan() {
-    this._planCtrl?.abort();
-  }
+  _abortPlan() { this._planCtrl?.abort(); }
 
   _setPlanBtn(running) {
     if (!this.planBtn) return;
@@ -775,10 +902,7 @@ export class PlanningScreen {
 
 // --- small builders ---------------------------------------------------------
 function statCell(label, valNode) {
-  return el("div", { class: "pf-stat" }, [
-    el("div", { class: "pf-stat__k", text: label }),
-    valNode,
-  ]);
+  return el("div", { class: "pf-stat" }, [el("div", { class: "pf-stat__k", text: label }), valNode]);
 }
 function routeLength(traj) {
   let m = 0;
@@ -789,9 +913,7 @@ function routeLength(traj) {
   }
   return m;
 }
-function prettyDem(name) {
-  return name.replace(/^merged_dem_/, "").replace(/\.tif$/, "").replace(/_/g, " ");
-}
+function prettyDem(name) { return name.replace(/^merged_dem_/, "").replace(/\.tif$/, "").replace(/_/g, " "); }
 function demPixels(dem) { return Number(dem?.width || 0) * Number(dem?.height || 0); }
 function isLargeDem(dem) { return demPixels(dem) >= 500_000_000; }
 function field(label, control) { return el("div", { class: "field" }, [el("span", { class: "label", text: label }), control]); }
@@ -813,7 +935,7 @@ function setOptions(sel, options) {
   if (options.some((o) => o.value === cur)) sel.value = cur;
 }
 function segBtn(label, selected, onClick) {
-  const b = el("button", { class: "seg__btn", role: "tab", "aria-selected": String(selected), text: label });
+  const b = el("button", { type: "button", class: "seg__btn", role: "tab", "aria-selected": String(selected), text: label });
   b.addEventListener("click", onClick);
   return b;
 }
@@ -834,7 +956,7 @@ function numInput(value, onChange, opts = {}) {
     onChange(n);
   };
   i.addEventListener("input", () => emit(false));
-  i.addEventListener("change", () => emit(true)); // clamp to [min,max] on commit
+  i.addEventListener("change", () => emit(true));
   return i;
 }
 function textInput(placeholder, onChange) {
@@ -846,13 +968,13 @@ function textPrefilled(value) { return el("input", { class: "input", type: "text
 function numPrefilled(value) { return el("input", { class: "input", type: "number", step: "any", value: String(value) }); }
 function num(input) { return Number(input.value || 0); }
 function gpsFields() {
-  const lat = el("input", { class: "input", type: "number", step: "any", min: "0", placeholder: "latitude" });
-  const lon = el("input", { class: "input", type: "number", step: "any", min: "0", placeholder: "longitude" });
-  const alt = el("input", { class: "input", type: "number", step: "any", placeholder: "altitude m" });
+  const lat = el("input", { class: "input", type: "number", step: "any", min: "0", placeholder: "lat" });
+  const lon = el("input", { class: "input", type: "number", step: "any", min: "0", placeholder: "lon" });
+  const alt = el("input", { class: "input", type: "number", step: "any", placeholder: "alt m" });
   const latH = hemiSelect(["N", "S"]);
   const lonH = hemiSelect(["E", "W"]);
-  const row = (a, b) => el("div", { style: { display: "grid", gridTemplateColumns: "1fr 58px", gap: "6px" } }, [a, b]);
-  const node = el("div", { style: { display: "grid", gap: "6px" } }, [row(lat, latH), row(lon, lonH), alt]);
+  const row = (a, b) => el("div", { style: { display: "grid", gridTemplateColumns: "1fr 52px", gap: "4px" } }, [a, b]);
+  const node = el("div", { style: { display: "grid", gap: "5px" } }, [row(lat, latH), row(lon, lonH), alt]);
   return {
     node,
     set(la, lo, al) {
@@ -860,6 +982,7 @@ function gpsFields() {
       lon.value = Math.abs(lo).toFixed(5); lonH.value = lo >= 0 ? "E" : "W";
       alt.value = Math.round(al);
     },
+    clear() { lat.value = ""; lon.value = ""; alt.value = ""; },
     get() {
       if (lat.value === "" || lon.value === "") return null;
       const la = Math.abs(Number(lat.value)) * (latH.value === "S" ? -1 : 1);
@@ -870,7 +993,7 @@ function gpsFields() {
   };
 }
 function hemiSelect(opts) {
-  const s = el("select", { class: "select", style: { paddingRight: "22px" } });
+  const s = el("select", { class: "select", style: { paddingRight: "20px", paddingLeft: "6px" } });
   opts.forEach((o) => s.append(el("option", { value: o, text: o })));
   return s;
 }

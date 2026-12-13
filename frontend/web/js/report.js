@@ -1,45 +1,212 @@
-// Final Report: a scrubbable replay of the whole flight (map + 3D viewer +
-// telemetry readout driven by a timeline you drag), and a mission report card
-// (verdict, impact geometry, deviation stats, a success score, and JSON export).
+// Final Report — clean full-bleed debrief & scrubbable 3D/2D flight replay
+// (no draggable widgets).
+// Top Replay Stage: Ground Track Map | 3D Flight Replay (with Chase/Orbit/Seeker/Overview) | Playhead Telemetry Rail
+// Anchored Scrubber Timeline directly below stage + clean Mission Debrief Report underneath.
 
-import { el, $, clear, toast, nf, fmtDist, fmtTime, fmtLat, fmtLon, clamp } from "./util.js";
+import { el, clear, toast, nf, fmtDist, fmtTime, fmtLat, fmtLon, clamp } from "./util.js";
 import { api } from "./api.js";
-import { Workspace } from "./widgets.js";
+import { createSplitter } from "./splitter.js";
 import { MapPanel } from "./map_panel.js";
 import { Viewer3D } from "./viewer3d.js";
 import { Player } from "./player.js";
 
 const SPEEDS = [0.5, 1, 2, 5, 10];
 const STAGE_COLORS = { BOOST: "--c-boost", CRUISE: "--c-actual", TERMINAL: "--c-terminal", IMPACT: "--c-terminal", PRE_LAUNCHED: "--ink-3" };
+const CAM_MODES = [
+  { id: "chase", label: "Chase" },
+  { id: "orbit", label: "Orbit" },
+  { id: "seeker", label: "Seeker" },
+  { id: "overview", label: "Overview" },
+];
 
 export class ReportScreen {
-  constructor(root, app) { this.root = root; this.app = app; this.built = false; this.player = null; this.data = null; this._lastIdx = -1; }
+  constructor(root, app) {
+    this.root = root;
+    this.app = app;
+    this.built = false;
+    this.player = null;
+    this.data = null;
+    this._lastIdx = -1;
+  }
 
   async activate() {
     if (!this.built) this._build();
-    if (!this.app.store.missions) { try { this.app.store.missions = await api.missions(); } catch { this.app.store.missions = []; } }
+    if (!this.app.store.missions) {
+      try { this.app.store.missions = await api.missions(); } catch { this.app.store.missions = []; }
+    }
     this._refreshActions();
     if (!this.data) {
       if (this.app.store.mission) this._loadData(this.app.store.mission);
       else if (this.app.store.missions?.length) this._loadReplay(this.app.store.missions[0].id);
     }
-    this.map?.invalidate(); this.viewer?.invalidate();
+    requestAnimationFrame(() => { this.map?.invalidate(); this.viewer?.invalidate(); });
   }
   deactivate() { this.player?.pause(); }
 
   _build() {
-    this.ws = new Workspace(this.root);
-    this._buildMap();
-    this._buildViewer();
-    this._buildReadout();
-    this._buildTimeline();
-    this._buildReport();
+    this.root.replaceChildren();
+
+    // 1. Ground Track Map pane
+    this.mapPane = el("section", { class: "rp-pane rp-pane--map" });
+    const mapExpand = icon("open_in_full", "Fullscreen map", () => {
+      this.mapPane.classList.toggle("is-fullscreen-pane");
+      requestAnimationFrame(() => this.map?.invalidate());
+    });
+    this.map = new MapPanel(this.mapPane, { legend: "mission", extraControls: [mapExpand] });
+
+    // 2. 3D Replay pane with full Chase/Orbit/Seeker/Overview cameras
+    const canvas = el("canvas");
+    this.camModeBtns = {};
+    const camSeg = el("div", { class: "seg", role: "tablist", "aria-label": "Replay 3D camera" },
+      CAM_MODES.map((m) => {
+        const b = el("button", {
+          type: "button", class: "seg__btn", role: "tab",
+          "aria-selected": String(m.id === "chase"), text: m.label,
+          onClick: () => this.viewer?.setCameraMode(m.id),
+        });
+        this.camModeBtns[m.id] = b;
+        return b;
+      }),
+    );
+    this.viewerPane = el("section", { class: "rp-pane rp-pane--3d" }, [
+      el("div", { class: "instr" }, [
+        canvas,
+        el("div", { class: "instr__hud instr__hud--br", html: "<b>Drag</b> orbit · <b>scroll</b> zoom" }),
+        el("div", { class: "instr__controls" }, [
+          camSeg,
+          icon("center_focus_strong", "Recenter Chase view", () => this.viewer?.resetView()),
+          icon("terrain", "Toggle terrain", () => { this.viewer.showTerrain = !this.viewer.showTerrain; this.viewer.invalidate(); }),
+          icon("open_in_full", "Fullscreen 3D replay", () => {
+            this.viewerPane.classList.toggle("is-fullscreen-pane");
+            requestAnimationFrame(() => this.viewer?.invalidate());
+          }),
+        ]),
+      ]),
+    ]);
+    this.viewer = new Viewer3D(canvas);
+    this.viewer.label = "TLAM";
+    this.viewer.onModeChange = (mode) => {
+      for (const [id, btn] of Object.entries(this.camModeBtns)) {
+        btn.setAttribute("aria-selected", String(id === mode));
+      }
+    };
+
+    // 3. Persistent in-place Playhead Telemetry Rail
+    this._buildReadoutDOM();
+    const readoutPane = el("aside", { class: "rp-pane rp-pane--readout" }, [
+      el("div", { class: "pane-bar" }, [
+        el("span", { class: "mi pane-bar__icon", text: "speed" }),
+        el("span", { class: "pane-bar__title", text: "State @ Playhead" }),
+      ]),
+      this.readoutHost,
+    ]);
+
+    const invalidateStage = () => { this.map?.invalidate(); this.viewer?.invalidate(); };
+    const replayStage = el("div", { class: "rp-stage" });
+    const mapSplit = createSplitter({
+      orientation: "vertical",
+      target: replayStage,
+      cssVar: "--rp-map-w",
+      storageKey: "rp-map-w",
+      defaultVal: 40,
+      unit: "%",
+      min: 20,
+      max: 65,
+      label: "Resize Ground Track and 3D Replay",
+      onResize: invalidateStage,
+    });
+    const readoutSplit = createSplitter({
+      orientation: "vertical",
+      target: replayStage,
+      cssVar: "--rp-readout-w",
+      storageKey: "rp-readout-w",
+      defaultVal: 268,
+      unit: "px",
+      min: 200,
+      max: () => Math.max(300, Math.round(replayStage.getBoundingClientRect().width * 0.40)),
+      invert: true,
+      label: "Resize Playhead Telemetry rail",
+      onResize: invalidateStage,
+    });
+    replayStage.append(this.mapPane, mapSplit, this.viewerPane, readoutSplit, readoutPane);
+
+    // 4. Anchored Timeline Scrubber
+    this.playBtn = el("button", { class: "timeline__play", "aria-label": "Play", onClick: () => this._toggle() }, [
+      el("span", { class: "mi", text: "play_arrow" }),
+    ]);
+    this.stagesEl = el("div", { class: "timeline__stages" });
+    this.progEl = el("div", { class: "timeline__progress", style: { width: "0%" } });
+    this.headEl = el("div", { class: "timeline__playhead", style: { left: "0%" } });
+    this.track = el("div", { class: "timeline__track" }, [this.stagesEl, this.progEl, this.headEl]);
+    this.timeEl = el("div", { class: "timeline__time", text: "00:00.0 / 00:00.0" });
+    this.speedSeg = el("div", { class: "seg timeline__speeds" }, SPEEDS.map((s) =>
+      el("button", {
+        type: "button", class: "seg__btn", "aria-selected": String(s === 1), text: `${s}×`,
+        onClick: (e) => {
+          this.player?.setSpeed(s);
+          Array.from(this.speedSeg.children).forEach((b) => b.setAttribute("aria-selected", String(b === e.currentTarget)));
+        },
+      })));
+
+    const timelineBar = el("div", { class: "timeline rp-timeline" }, [
+      el("div", { class: "timeline__row" }, [
+        this.playBtn,
+        el("div", { class: "timeline__scrub-wrap" }, [this.track]),
+        this.timeEl,
+        this.speedSeg,
+      ]),
+    ]);
+    this._wireScrub();
+
+    // 5. Mission Debrief Card Section
+    this.reportBody = el("section", { class: "rp-debrief" });
+    this._renderReport();
+
+    const shell = el("div", { class: "rp-layout" });
+    const stageHeightSplit = createSplitter({
+      orientation: "horizontal",
+      target: shell,
+      cssVar: "--rp-stage-h",
+      storageKey: "rp-stage-h",
+      defaultVal: 480,
+      unit: "px",
+      min: 250,
+      max: () => Math.max(360, Math.round(window.innerHeight * 0.78)),
+      label: "Resize replay stage height",
+      onResize: invalidateStage,
+    });
+    shell.append(replayStage, stageHeightSplit, timelineBar, this.reportBody);
+    this.root.append(shell);
     this.built = true;
+  }
+
+  _buildReadoutDOM() {
+    const r = (this._roRefs = {});
+    const mkKv = (key, label) => {
+      const v = el("span", { class: "kv__v", text: "—" });
+      r[key] = v;
+      return el("div", { class: "kv" }, [el("span", { class: "kv__k", text: label }), v]);
+    };
+    r.stageChip = el("div", { class: "chip", style: { marginBottom: "10px" } }, [
+      (r.stageText = el("span", { text: "—" })),
+    ]);
+    this.readoutHost = el("div", { class: "rp-readout-body" }, [
+      r.stageChip,
+      title("Position"),
+      mkKv("lat", "Latitude"), mkKv("lon", "Longitude"),
+      mkKv("alt", "Altitude MSL"), mkKv("agl", "Height AGL"),
+      title("Motion"),
+      mkKv("gs", "Ground speed"), mkKv("vs", "Vertical speed"),
+      mkKv("hdg", "Heading"), mkKv("fpa", "Flight-path"),
+      title("Navigation error"),
+      mkKv("epos", "Position error"), mkKv("ealt", "Altitude error"),
+      mkKv("totgt", "To target"),
+    ]);
   }
 
   _refreshActions() {
     const missions = this.app.store.missions || [];
-    const src = el("select", { class: "select", style: { width: "230px" } });
+    const src = el("select", { class: "select", style: { width: "240px" } });
     if (this.app.store.mission) src.append(el("option", { value: "current", text: "◆ Current mission" }));
     missions.forEach((m) => src.append(el("option", { value: m.id, text: `${short(m.id)} · ${m.final_stage}` })));
     src.value = this.data?.id === this.app.store.mission?.id && this.app.store.mission ? "current" : (this.data?.id || (missions[0]?.id ?? ""));
@@ -47,51 +214,25 @@ export class ReportScreen {
       if (src.value === "current") this._loadData(this.app.store.mission);
       else this._loadReplay(src.value);
     });
-    const exportBtn = el("button", { class: "btn btn--sm btn--ghost", onClick: () => this._export() }, [el("span", { class: "mi", text: "download" }), el("span", { text: "Export" })]);
-    this.app.setActions([this.app.hiddenWidgetsControl(this.ws), src, exportBtn]);
-  }
-
-  // --- widgets --------------------------------------------------------------
-  _buildMap() {
-    this.ws.add({ id: "r-map", title: "Ground Track", cols: 5, rows: 6, instrument: true, flush: true,
-      build: (body) => { this.map = new MapPanel(body, { legend: "mission" }); } });
-  }
-  _buildViewer() {
-    this.ws.add({ id: "r-viewer", title: "3D Replay · Posture", cols: 4, rows: 6, instrument: true, flush: true,
-      build: (body) => { const c = el("canvas"); body.append(el("div", { class: "instr" }, [c, el("div", { class: "instr__hud instr__hud--tl", html: "<b>Drag</b> orbit · <b>scroll</b> zoom" }), el("div", { class: "instr__controls" }, [icon("center_focus_strong", "Recenter on missile", () => { this.viewer.follow = true; this.viewer.resetView(); }), icon("zoom_out_map", "Frame whole mission", () => this.viewer.frameCamera())])])); this.viewer = new Viewer3D(c); this.viewer.label = "TLAM"; } });
-  }
-  _buildReadout() {
-    this.ws.add({ id: "r-readout", title: "State @ Playhead", cols: 3, rows: 6, flush: true,
-      build: (body) => { this.readout = el("div", { style: { padding: "12px 14px", overflow: "auto", height: "100%" } }); body.append(this.readout); } });
-  }
-  _buildTimeline() {
-    this.ws.add({ id: "r-timeline", title: "Timeline", cols: 12, rows: 2, flush: true,
-      build: (body) => {
-        this.playBtn = el("button", { class: "timeline__play", "aria-label": "Play", onClick: () => this._toggle() }, [el("span", { class: "mi", text: "play_arrow" })]);
-        this.stagesEl = el("div", { class: "timeline__stages" });
-        this.progEl = el("div", { class: "timeline__progress", style: { width: "0%" } });
-        this.headEl = el("div", { class: "timeline__playhead", style: { left: "0%" } });
-        this.track = el("div", { class: "timeline__track" }, [this.stagesEl, this.progEl, this.headEl]);
-        this.timeEl = el("div", { class: "timeline__time", text: "00:00.0 / 00:00.0" });
-        this.speedSeg = el("div", { class: "seg timeline__speeds" }, SPEEDS.map((s) => el("button", { class: "seg__btn", "aria-selected": String(s === 1), text: `${s}×`, onClick: (e) => { this.player?.setSpeed(s); Array.from(this.speedSeg.children).forEach((b) => b.setAttribute("aria-selected", String(b === e.currentTarget))); } })));
-        body.append(el("div", { class: "timeline" }, [el("div", { class: "timeline__row" }, [this.playBtn, el("div", { class: "timeline__scrub-wrap" }, [this.track]), this.timeEl, this.speedSeg])]));
-        this._wireScrub();
-      } });
-  }
-  _buildReport() {
-    this.ws.add({ id: "r-report", title: "Mission Report", cols: 12, rows: 8, flush: true,
-      build: (body) => { this.reportBody = el("div", { style: { padding: "18px", overflow: "auto", height: "100%" } }); body.append(this.reportBody); this._renderReport(); } });
+    const exportBtn = el("button", { class: "btn btn--sm btn--ghost", onClick: () => this._export() }, [
+      el("span", { class: "mi", text: "download" }), el("span", { text: "Export" }),
+    ]);
+    this.app.setActions([src, exportBtn]);
   }
 
   _wireScrub() {
     let dragging = false;
-    const seek = (e) => { const r = this.track.getBoundingClientRect(); const f = clamp((e.clientX - r.left) / r.width, 0, 1); this.player?.seekFraction(f); };
+    const seek = (e) => {
+      const r = this.track.getBoundingClientRect();
+      const f = clamp((e.clientX - r.left) / r.width, 0, 1);
+      this.player?.seekFraction(f);
+    };
     this.track.addEventListener("pointerdown", (e) => { dragging = true; this.track.setPointerCapture(e.pointerId); this.player?.pause(); this._syncPlay(); seek(e); });
     this.track.addEventListener("pointermove", (e) => dragging && seek(e));
     this.track.addEventListener("pointerup", (e) => { dragging = false; this.track.releasePointerCapture?.(e.pointerId); });
   }
 
-  // --- data -----------------------------------------------------------------
+  // --- Data Loading ---------------------------------------------------------
   async _loadReplay(id) {
     try { const data = await api.mission(id); this._loadData(data); toast(`Loaded ${short(id)}`, "ok"); }
     catch (e) { toast(`Load failed: ${e.message}`, "err"); }
@@ -103,21 +244,19 @@ export class ReportScreen {
     this.player?.destroy();
     this.stats = computeStats(data.frames, data.result);
 
-    // scene
     const s0 = data.frames[0].true;
     const startGps = [s0.lat, s0.lon, s0.alt];
     const demName = data.dem_name || this._demForPoint(s0.lat, s0.lon);
     let grid = data.dem_grid;
-    if (!grid && demName) { try { grid = await api.demGrid(demName); } catch { /* ignore */ } }
+    if (!grid && demName) { try { grid = await api.demGrid(demName, 220); } catch { /* ignore */ } }
     if (grid) { this.map.setDEM(grid); this.viewer.setDEM(grid); }
     this.viewer.setStart(startGps); this.map.setStart(startGps);
     const tgt = data.result?.target_gps || data.trajectory?.[data.trajectory.length - 1];
     if (tgt) { this.viewer.setTarget(tgt); this.map.setTarget(tgt); }
     this.map.setPlan(data.trajectory || null); this.viewer.setPlan(data.trajectory || null);
-    this.viewer.follow = true; this.viewer.resetView();
+    this.viewer.resetView();
     this._fitMap();
 
-    // stage segments on timeline
     this._renderStageSegments(data.frames);
 
     this.player = new Player(data.frames, "replay");
@@ -148,20 +287,29 @@ export class ReportScreen {
       const st = frames[i]?.stage;
       if (st !== cur || i === frames.length) {
         const from = frames[start].t, to = frames[Math.min(i, frames.length - 1)].t;
-        this.stagesEl.append(el("div", { class: "timeline__stage-seg", style: { width: `${((to - from) / total) * 100}%`, background: `var(${STAGE_COLORS[cur] || "--ink-3"})` } }));
+        this.stagesEl.append(el("div", {
+          class: "timeline__stage-seg",
+          style: { width: `${((to - from) / total) * 100}%`, background: `var(${STAGE_COLORS[cur] || "--ink-3"})` },
+        }));
         start = i; cur = st;
       }
     }
   }
 
-  // --- playback -------------------------------------------------------------
+  // --- Playback -------------------------------------------------------------
   _toggle() { this.player?.toggle(); this._syncPlay(); }
   _syncPlay() { const p = this.player?.playing; if (this.playBtn) this.playBtn.querySelector(".mi").textContent = p ? "pause" : "play_arrow"; }
 
   _renderFrame(frame, index) {
     if (!frame) return;
-    if (index === this._lastIdx + 1) { this.map.pushPath(frame.true.lat, frame.true.lon, frame.stage); this.viewer.pushFrame(frame); }
-    else { const upto = this.player.frames.slice(0, index + 1); this.map.setPathPoints(upto.map((f) => ({ lat: f.true.lat, lon: f.true.lon, stage: f.stage }))); this.viewer.setPathFrames(upto); }
+    if (index === this._lastIdx + 1) {
+      this.map.pushPath(frame.true.lat, frame.true.lon, frame.stage);
+      this.viewer.pushFrame(frame);
+    } else {
+      const upto = this.player.frames.slice(0, index + 1);
+      this.map.setPathPoints(upto.map((f) => ({ lat: f.true.lat, lon: f.true.lon, stage: f.stage })));
+      this.viewer.setPathFrames(upto);
+    }
     this._lastIdx = index;
     this.map.setMissile({ lat: frame.true.lat, lon: frame.true.lon, yaw: frame.att.yaw, label: "TLAM", stage: frame.stage });
 
@@ -169,41 +317,48 @@ export class ReportScreen {
     this.progEl.style.width = `${(frame.t / dur) * 100}%`;
     this.headEl.style.left = `${(frame.t / dur) * 100}%`;
     this.timeEl.textContent = `${fmtTime(frame.t)} / ${fmtTime(dur)}`;
-    this._renderReadout(frame);
+    this._patchReadout(frame);
     this._syncPlay();
   }
 
-  _renderReadout(f) {
-    clear(this.readout);
-    this.readout.append(
-      el("div", { class: "chip", dataset: { stage: f.stage }, style: { marginBottom: "10px", color: `var(${STAGE_COLORS[f.stage] || "--ink"})` } }, [el("span", { text: f.stage })]),
-      title("Position"),
-      kvs([["Latitude", fmtLat(f.true.lat)], ["Longitude", fmtLon(f.true.lon)], ["Altitude MSL", `${nf(f.true.alt)} m`], ["Height AGL", f.true.agl != null ? `${nf(f.true.agl)} m` : "—"]]),
-      title("Motion"),
-      kvs([["Ground speed", `${nf(f.vel.ground_speed)} m/s`], ["Vertical speed", `${nf(f.vel.up, 1)} m/s`], ["Heading", `${nf(f.att.yaw, 1)}°`], ["Flight-path", `${nf(f.att.fpa, 2)}°`]]),
-      title("Navigation error"),
-      kvs([["Position error", `${nf(f.err.pos_m, 1)} m`, f.err.pos_m > 100 ? "danger" : f.err.pos_m > 50 ? "warn" : "ok"], ["Altitude error", `${nf(f.err.alt_m, 1)} m`], ["To target", f.progress.to_target_m != null ? fmtDist(f.progress.to_target_m) : "—"]]),
-    );
+  _patchReadout(f) {
+    const r = this._roRefs;
+    r.stageChip.dataset.stage = f.stage;
+    r.stageChip.style.color = `var(${STAGE_COLORS[f.stage] || "--ink"})`;
+    r.stageText.textContent = f.stage;
+    r.lat.textContent = fmtLat(f.true.lat);
+    r.lon.textContent = fmtLon(f.true.lon);
+    r.alt.textContent = `${nf(f.true.alt)} m`;
+    r.agl.textContent = f.true.agl != null ? `${nf(f.true.agl)} m` : "—";
+    r.gs.textContent = `${nf(f.vel.ground_speed)} m/s`;
+    r.vs.textContent = `${nf(f.vel.up, 1)} m/s`;
+    r.hdg.textContent = `${nf(f.att.yaw, 1)}°`;
+    r.fpa.textContent = `${nf(f.att.fpa, 2)}°`;
+    r.epos.textContent = `${nf(f.err.pos_m, 1)} m`;
+    r.epos.className = `kv__v is-${f.err.pos_m > 100 ? "danger" : f.err.pos_m > 50 ? "warn" : "ok"}`;
+    r.ealt.textContent = `${nf(f.err.alt_m, 1)} m`;
+    r.totgt.textContent = f.progress.to_target_m != null ? fmtDist(f.progress.to_target_m) : "—";
   }
 
-  // --- report card ----------------------------------------------------------
+  // --- Mission Report Card --------------------------------------------------
   _renderReport() {
     clear(this.reportBody);
-    if (!this.data) { this.reportBody.append(state("summarize", "No mission loaded", "Select a mission to generate its report.")); return; }
+    if (!this.data) {
+      this.reportBody.append(state("summarize", "No mission loaded", "Select a recorded mission from the top bar or complete a live flight."));
+      return;
+    }
     const r = this.data.result || {};
     const outcome = (r.outcome || "TIMEOUT").toUpperCase();
     const s = this.stats;
     const score = successScore(r, s);
 
     const rep = el("div", { class: "report" });
-    // verdict
     rep.append(el("div", { class: "verdict", dataset: { verdict: outcome } }, [
       el("div", { class: "verdict__badge" }, [el("span", { class: "mi", text: verdictIcon(outcome) })]),
-      el("div", {}, [el("div", { class: "verdict__title", text: verdictTitle(outcome) }), el("div", { class: "verdict__sub", text: verdictSub(outcome, r) })]),
+      el("div", {}, [el("div", { class: "verdict__title", text: verdictTitle(outcome) }), el("div", { class: "verdict__sub", text: verdictSub(outcome) })]),
       el("div", { class: "verdict__score" }, [scoreRing(score), el("div", { class: "label", style: { marginTop: "6px" }, text: "Mission score" })]),
     ]));
 
-    // metric tiles
     const tiles = [
       tile("Miss distance", r.miss_distance_m != null ? fmtDist(r.miss_distance_m, 1) : "—", r.miss_distance_m != null && r.blast_radius_m ? (r.miss_distance_m <= r.blast_radius_m ? "within blast" : "outside blast") : ""),
       tile("Impact angle", r.impact_angle_deg != null ? `${nf(r.impact_angle_deg, 1)}°` : "—", "flight-path at impact"),
@@ -216,7 +371,6 @@ export class ReportScreen {
     ];
     rep.append(el("div", { class: "report__grid" }, tiles));
 
-    // analysis
     rep.append(el("div", { class: "verdict", style: { display: "block", padding: "18px 22px" } }, [
       el("div", { class: "label", style: { marginBottom: "10px" }, text: "Assessment" }),
       el("p", { style: { color: "var(--ink-2)", lineHeight: "1.6", maxWidth: "75ch" }, text: assessment(outcome, r, s) }),
@@ -252,7 +406,7 @@ export class ReportScreen {
 }
 
 // --- stats / scoring --------------------------------------------------------
-function computeStats(frames, result) {
+function computeStats(frames) {
   let maxPosError = 0, maxAlt = 0, maxSpeed = 0, maxAgl = 0;
   for (const f of frames) {
     maxPosError = Math.max(maxPosError, f.err.pos_m);
@@ -261,14 +415,8 @@ function computeStats(frames, result) {
     if (f.true.agl != null) maxAgl = Math.max(maxAgl, f.true.agl);
   }
   const last = frames[frames.length - 1];
-  return {
-    duration: last.t, samples: frames.length,
-    maxPosError, maxAlt, maxSpeed, maxAgl,
-    distanceFlown: last.progress.traveled_m,
-    finalPosError: last.err.pos_m,
-  };
+  return { duration: last.t, samples: frames.length, maxPosError, maxAlt, maxSpeed, maxAgl, distanceFlown: last.progress.traveled_m, finalPosError: last.err.pos_m };
 }
-
 function successScore(r, s) {
   const o = (r.outcome || "").toUpperCase();
   let score = { HIT: 92, MISS: 52, CFIT: 24, TIMEOUT: 16, ABORTED: 8 }[o] ?? 20;
@@ -277,10 +425,9 @@ function successScore(r, s) {
     if (o === "HIT") score += clamp((blast - r.miss_distance_m) / blast, 0, 1) * 8;
     else if (o === "MISS") score -= clamp((r.miss_distance_m - blast) / (blast * 12), 0, 1) * 22;
   }
-  if (s?.maxPosError != null) score -= clamp((s.maxPosError - 60) / 600, 0, 1) * 12; // navigation drift penalty
+  if (s?.maxPosError != null) score -= clamp((s.maxPosError - 60) / 600, 0, 1) * 12;
   return Math.round(clamp(score, 0, 100));
 }
-
 function assessment(o, r, s) {
   const parts = [];
   if (o === "HIT") parts.push(`Target neutralised. The missile impacted ${r.miss_distance_m != null ? r.miss_distance_m.toFixed(1) + " m" : "within lethal radius"} from the aim point, inside the ${r.blast_radius_m ?? 40} m blast radius.`);
@@ -291,21 +438,18 @@ function assessment(o, r, s) {
   parts.push(`Peak navigation error was ${s.maxPosError.toFixed(1)} m (estimate vs. truth), peaking speed ${s.maxSpeed.toFixed(0)} m/s and altitude ${s.maxAlt.toFixed(0)} m MSL over ${fmtTime(s.duration)} of flight.`);
   return parts.join(" ");
 }
-
 function verdictIcon(o) { return { HIT: "gps_fixed", MISS: "adjust", CFIT: "warning", TIMEOUT: "timer_off", ABORTED: "block" }[o] || "help"; }
 function verdictTitle(o) { return { HIT: "TARGET HIT", MISS: "MISS", CFIT: "CFIT", TIMEOUT: "TIMED OUT", ABORTED: "ABORTED" }[o] || o; }
-function verdictSub(o, r) {
+function verdictSub(o) {
   if (o === "HIT") return "Warhead detonated within lethal radius";
   if (o === "MISS") return "Impact outside lethal radius";
   if (o === "CFIT") return "Impacted terrain before target";
   if (o === "TIMEOUT") return "Flight-time guard reached before impact";
   return "Run terminated early";
 }
-
 function scoreRing(score) {
   const c = score >= 75 ? "--success" : score >= 45 ? "--warn" : "--danger";
-  const R = 42, C = 2 * Math.PI * R;
-  const off = C * (1 - score / 100);
+  const R = 42, C = 2 * Math.PI * R, off = C * (1 - score / 100);
   const svg = `<svg width="96" height="96" viewBox="0 0 96 96">
     <circle cx="48" cy="48" r="${R}" fill="none" stroke="var(--line-2)" stroke-width="7"/>
     <circle cx="48" cy="48" r="${R}" fill="none" stroke="var(${c})" stroke-width="7" stroke-linecap="round"
@@ -313,12 +457,15 @@ function scoreRing(score) {
   </svg>`;
   return el("div", { class: "verdict__score-ring" }, [el("div", { html: svg }), el("div", { class: "verdict__score-num", style: { color: `var(${c})` }, text: String(score) })]);
 }
-
-// --- small builders ---------------------------------------------------------
-function short(id) { return id.replace(/^flight_/, "").replace(/\+00-00$/, "").replace("T", " "); }
-function icon(name, title, onClick) { return el("button", { class: "instr__btn", title, "aria-label": title, onClick }, [el("span", { class: "mi", text: name })]); }
-function leg(colorVar, label) { return el("span", {}, [el("i", { style: { color: `var(${colorVar})` } }), el("span", { text: label })]); }
+function short(id) {
+  return id
+    .replace(/^flight_/, "")
+    .replace(/\.\d+\+00-00$/, "")
+    .replace(/\+00-00$/, "")
+    .replace("T", " ")
+    .replace(/(\d{2})-(\d{2})-(\d{2})$/, "$1:$2:$3");
+}
+function icon(name, title, onClick) { return el("button", { type: "button", class: "instr__btn", title, "aria-label": title, onClick }, [el("span", { class: "mi", text: name })]); }
 function title(t) { return el("div", { class: "label", style: { margin: "12px 0 6px" }, text: t }); }
 function state(ic, t, m) { return el("div", { class: "state" }, [el("span", { class: "mi", text: ic }), el("span", { class: "state__title", text: t }), el("span", { class: "state__msg", text: m })]); }
-function kvs(rows) { return el("div", {}, rows.map(([k, v, cls]) => el("div", { class: "kv" }, [el("span", { class: "kv__k", text: k }), el("span", { class: `kv__v ${cls ? "is-" + cls : ""}`, text: v })]))); }
 function tile(k, v, u) { return el("div", { class: "metric-tile" }, [el("div", { class: "metric-tile__k", text: k }), el("div", { class: "metric-tile__v" }, [document.createTextNode(v), u ? el("span", { class: "metric-tile__u", text: u }) : ""])]); }

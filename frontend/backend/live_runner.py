@@ -153,7 +153,7 @@ def build_config(cfg: dict):
         dem_name=cfg["dem_name"],
         start_gps=tuple(cfg["start_gps"]),
         target_gps=tuple(cfg["target_gps"]),
-        heuristic_weight=_opt_float(cfg.get("heuristic_weight"), 2.0),
+        heuristic_weight=_opt_float(cfg.get("heuristic_weight"), 1.1),
         impact_angle_deg=_opt_float(cfg.get("impact_angle_deg"), -30.0),
         detonation_radius_m=_opt_float(cfg.get("detonation_radius_m"), 25.0),
         wind_speed_ref_ms=_opt_float(cfg.get("wind_speed_ref_ms"), 8.0),
@@ -233,7 +233,19 @@ def iter_frames(
         sim.trajectory = np.asarray(plan["trajectory"], dtype=float)
         log(f"[plan] trajectory ready: {len(sim.trajectory):,} waypoints")
 
-    sim.state = sim._build_initial_state(config.start_gps)
+    dem = sim.pathfinding.dem_loader
+    # Ensure launch altitude sits cleanly on the launch rail above exact DEM ground
+    # so rounding or steep slopes never trigger an immediate t=0.002s CFIT.
+    start_lat, start_lon, start_alt = config.start_gps
+    pad_ground = dem.get_elevation(start_lat, start_lon)
+    if pad_ground is not None and start_alt <= float(pad_ground) + 1.0:
+        clamped_alt = float(pad_ground) + 2.0
+        log(f"[launch] pad alt adjusted {start_alt:.1f} m → {clamped_alt:.1f} m (ground {pad_ground:.1f} m)")
+        start_gps_eff = (start_lat, start_lon, clamped_alt)
+    else:
+        start_gps_eff = config.start_gps
+
+    sim.state = sim._build_initial_state(start_gps_eff)
     sim._pre_ignition_setup()
     sim._ignite()
     log("[launch] boost ignition")
@@ -242,7 +254,6 @@ def iter_frames(
     # sampled at 10 Hz, so a live mission also leaves a replayable flight log behind.
     sim.logger = FlightLogger(interval_s=0.1, missile_id=config.missile_id).open()
 
-    dem = sim.pathfinding.dem_loader
     next_emit = 0.0
     csv_path = None
 

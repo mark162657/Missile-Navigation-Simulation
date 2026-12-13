@@ -39,22 +39,25 @@ app = FastAPI(title="Missile Guidance — Web Control Terminal", version="1.0.0"
 # DEM / terrain
 # --------------------------------------------------------------------------- #
 @app.get("/api/dems")
-def get_dems() -> list[dict]:
-    return dem_service.list_dems()
+async def get_dems() -> list[dict]:
+    return await asyncio.to_thread(dem_service.list_dems)
 
 
 @app.get("/api/dems/{name}/grid")
-def get_dem_grid(name: str, max_size: int = 180):
+async def get_dem_grid(name: str, max_size: int = 180):
     try:
-        return dem_service.elevation_grid(name, max_size=max(32, min(max_size, 512)))
+        return await asyncio.to_thread(
+            dem_service.elevation_grid, name, max(32, min(max_size, 512))
+        )
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
 
 
 @app.get("/api/dems/{name}/elevation")
-def get_dem_elevation(name: str, lat: float, lon: float):
+async def get_dem_elevation(name: str, lat: float, lon: float):
     try:
-        return {"lat": lat, "lon": lon, "elevation_m": dem_service.elevation_at(name, lat, lon)}
+        elev = await asyncio.to_thread(dem_service.elevation_at, name, lat, lon)
+        return {"lat": lat, "lon": lon, "elevation_m": elev}
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -126,7 +129,7 @@ class PlanRequest(BaseModel):
     start_gps: list[float]
     target_gps: list[float]
     engine: Literal["rust", "cpp"] = "rust"
-    heuristic_weight: float = 2.0
+    heuristic_weight: float = 1.1
     downsample_k: int = Field(default=4, ge=1, le=256)
 
 

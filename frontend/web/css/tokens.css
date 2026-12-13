@@ -153,6 +153,7 @@
 /* -------------------------------- Reset ---------------------------------- */
 *, *::before, *::after { box-sizing: border-box; }
 * { margin: 0; }
+[hidden] { display: none !important; }
 
 html, body { height: 100%; }
 
@@ -274,6 +275,9 @@ ul { list-style: none; padding: 0; }
   background-repeat: no-repeat;
   background-position: right 9px center;
   padding-right: 26px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
 .select::picker-icon { display: none; }

@@ -72,6 +72,10 @@ export class MapPanel {
     this.infoHud = el("div", { class: "instr__hud instr__hud--tl mono" });
     this.coordHud = el("div", { class: "instr__hud instr__hud--br mono" });
     this.legendEl = el("div", { class: "instr__legend" });
+    this.loadingEl = el("div", { class: "map-loading", hidden: true }, [
+      el("span", { class: "spinner" }),
+      (this.loadingLabel = el("span", { text: "Loading DEM…" })),
+    ]);
 
     this.modeSeg = el("div", { class: "seg", style: { padding: "2px" } }, [
       segBtn("DEM relief", true, () => this.setMode("dem")),
@@ -84,7 +88,9 @@ export class MapPanel {
       ...extraControls,
     ]);
 
-    this.root = el("div", { class: "instr map-surface" }, [this.canvas, this.leafletEl, this.controls, this.infoHud, this.coordHud, this.legendEl]);
+    this.root = el("div", { class: "instr map-surface" }, [
+      this.canvas, this.leafletEl, this.controls, this.infoHud, this.coordHud, this.legendEl, this.loadingEl,
+    ]);
     host.append(this.root);
 
     this.dem = new Map2D(this.canvas);
@@ -147,7 +153,15 @@ export class MapPanel {
   setTarget(gps) { this.data.target = gps; this.dem.setTarget(gps); this._syncLeafletMarkers(); }
   setMissile(m) { this.data.missile = m; this.dem.setMissile(m); this._syncLeafletMissile(); }
   setPullup(gps) { this.data.pullup = gps; this.dem.setPullup(gps); this._syncLeafletPullup(); this._renderLegend(); }
-  invalidate() { this.dem.invalidate(); }
+  invalidate() {
+    this.dem.invalidate();
+    if (this.mode === "map" && this.map) requestAnimationFrame(() => this.map.invalidateSize());
+  }
+  setLoading(on, label = "Loading DEM…") {
+    if (!this.loadingEl) return;
+    this.loadingEl.hidden = !on;
+    if (this.loadingLabel) this.loadingLabel.textContent = label;
+  }
   setInfo(html) { this.infoHud.innerHTML = html; }
   get grid() { return this.data.grid; }
 
