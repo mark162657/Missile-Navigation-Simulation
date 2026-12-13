@@ -66,9 +66,21 @@ const TURN_STEPS: [[u8; 8]; 8] = [
     [3, 1, 3, 1, 4, 2, 2, 0], // 7: SE
 ];
 
+pub fn search(
+    dem_slice: &[f32],
+    rows: usize,
+    cols: usize,
+    mx_slice: &[f64],
+    my_slice: &[f64],
+    start: (usize, usize),
+    end: (usize, usize),
+    heuristic_weight: f32,
+) -> Vec<(usize, usize)> {
+    search_with_mask(dem_slice, rows, cols, mx_slice, my_slice, start, end, heuristic_weight, None)
+}
 
 // Main algorithm function
-pub fn search(
+pub fn search_with_mask(
     dem_slice: &[f32],
     rows: usize, // num of rows
     cols: usize, // num of cols
@@ -77,6 +89,7 @@ pub fn search(
     start: (usize, usize),
     end: (usize, usize),
     heuristic_weight: f32,
+    mask: Option<(&[bool], usize, usize)>
 ) -> Vec<(usize, usize)> {
 
     let mut node_explored: usize = 0;
@@ -138,6 +151,14 @@ pub fn search(
                 && new_col >= 0
                 && new_col < cols as isize
             {
+                if let Some((allowed_block, coarse_cols, k)) = mask {
+                    let br = (new_row as usize) / k;
+                    let bc = (new_col as usize) / k;
+                    if !allowed_block[br * coarse_cols + bc] {
+                        continue;
+                    }
+                }
+
                 let dist_m = match i {
                     0 | 1 => my,
                     2 | 3 => mx,

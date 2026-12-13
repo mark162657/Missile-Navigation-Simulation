@@ -1,9 +1,6 @@
 use crate::astar;
-use crate::cfa;
-use memmap2::Mmap;
-use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 
-pub fn cfa_search (
+pub fn cfa_search(
     fine_dem_slice: &[f32],
     fine_rows: usize,
     fine_cols: usize,
@@ -52,5 +49,16 @@ pub fn cfa_search (
         }
     }
 
-    Vec::new()
+    // Stage 3: Fine A* restricted to the augmented coarse corridor
+    astar::search_with_mask(
+        fine_dem_slice,
+        fine_rows,
+        fine_cols,
+        mx_slice,
+        my_slice,
+        start,
+        end,
+        heuristic_weight,
+        Some((&allowed_block, coarse_cols, k)),
+    )
 }
