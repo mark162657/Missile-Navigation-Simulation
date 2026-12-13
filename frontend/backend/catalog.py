@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,8 @@ LOG_DIR = DATA_ROOT / "logs"
 RESULTS_DIR = DATA_ROOT / "results"
 
 _TS = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARY_CACHE: dict[tuple[str, float, int], dict] = {}
 
 
 def list_profiles() -> list[dict]:
@@ -83,34 +86,87 @@ def list_missions() -> list[dict]:
 
 def _summarise_log(path: Path) -> dict | None:
     try:
+        st = path.stat()
+        key = (path.name, st.st_mtime, st.st_size)
+    except OSError:
+        return None
+    with _SUMMARY_LOCK:
+        hit = _SUMMARY_CACHE.get(key)
+        if hit is not None:
+            return dict(hit)
+    try:
         with path.open(newline="", encoding="utf-8") as fh:
-            rows = list(csv.DictReader(fh))
+            reader = csv.DictReader(fh)
+            first = None
+            last = None
+            samples = 0
+            stages = set()
+            max_alt = float("-inf")
+            max_spd = 0.0
+            max_err = 0.0
+            for r in reader:
+                if first is None:
+                    first = r
+                last = r
+                samples += 1
+                st_name = r.get("stage")
+                if st_name:
+                    stages.add(st_name)
+                try:
+                    v = float(r.get("true_alt_m") or 0.0)
+                    if v > max_alt:
+                        max_alt = v
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    v = float(r.get("ground_speed_ms") or 0.0)
+                    if v > max_spd:
+                        max_spd = v
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    v = float(r.get("pos_error_m") or 0.0)
+                    if v > max_err:
+                        max_err = v
+                except (TypeError, ValueError):
+                    pass
     except Exception:  # noqa: BLE001
         return None
-    if not rows:
+    if first is None or last is None:
         return None
-    first, last = rows[0], rows[-1]
 
-    def f(row, key, default=0.0):
+    def f(row, col, default=0.0):
         try:
-            return float(row.get(key) or default)
+            return float(row.get(col) or default)
         except (TypeError, ValueError):
             return default
 
-    stages = {r.get("stage") for r in rows}
-    return {
+    summary = {
         "id": path.stem,
-        "samples": len(rows),
+        "samples": samples,
         "duration_s": f(last, "time_s"),
         "final_stage": last.get("stage"),
         "stages": [s for s in ("BOOST", "CRUISE", "TERMINAL", "IMPACT") if s in stages],
         "start_gps": [f(first, "true_lat"), f(first, "true_lon"), f(first, "true_alt_m")],
         "end_gps": [f(last, "true_lat"), f(last, "true_lon"), f(last, "true_alt_m")],
-        "max_alt_m": max(f(r, "true_alt_m") for r in rows),
-        "max_speed_ms": max(f(r, "ground_speed_ms") for r in rows),
-        "max_pos_error_m": max(f(r, "pos_error_m") for r in rows),
+        "max_alt_m": 0.0 if max_alt == float("-inf") else max_alt,
+        "max_speed_ms": max_spd,
+        "max_pos_error_m": max_err,
         "distance_flown_m": f(last, "distance_traveled_m"),
     }
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE[key] = summary
+    return dict(summary)
+
+
+def delete_mission(mission_id: str) -> bool:
+    """Remove a recorded flight log CSV by id."""
+    safe = Path(mission_id).name
+    path = LOG_DIR / f"{safe}.csv"
+    if not path.exists():
+        return False
+    path.unlink()
+    return True
 
 
 def load_flightlog(mission_id: str) -> dict | None:

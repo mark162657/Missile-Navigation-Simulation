@@ -273,6 +273,8 @@ export class Viewer3D {
     this.onModeChange = null;
     this.follow = true;
     this.showTerrain = true;
+    this.showPlanned = true;
+    this.showFlown = true;
 
     // Realistic terrain vertical scale + crisp balanced missile scale
     this.vExag = 1.65;
@@ -387,7 +389,6 @@ export class Viewer3D {
     this.meshBooster = buildBooster().upload(gl);
     this.meshFlameOuter = buildFlame([1.0, 0.50, 0.14]).upload(gl);
     this.meshFlameInner = buildFlame([1.0, 0.96, 0.78]).upload(gl);
-    this.meshTurboCore = buildFlame([0.42, 0.74, 1.0]).upload(gl);
     this.meshApron = buildApron().upload(gl);
 
     this.sun = norm([-0.62, 0.48, 0.62]);
@@ -1235,37 +1236,25 @@ export class Viewer3D {
       }
     }
 
-    // Engine plumes (solid rocket booster OR cruise/terminal turbofan glow)
-    if (!destroyed && !hideSelf) {
+    // Solid-rocket booster exhaust flame during BOOST only
+    // (post-separation CRUISE/TERMINAL is subsonic turbofan-powered -> no visible flame)
+    if (!destroyed && !hideSelf && stage === "BOOST") {
       const now = this._effectTime();
-      if (stage === "BOOST") {
-        const flick = 0.86 + 0.18 * Math.sin(now * 47) + 0.10 * Math.sin(now * 89 + 1.7) + 0.06 * Math.sin(now * 211);
-        const fpos = add(pos, scale(f, NOZZLE_X * k));
-        let avail = Infinity;
-        const gzN = this._groundZAt(fpos[0], fpos[1]);
-        if (gzN != null && f[2] > 0.02) avail = Math.max(0, fpos[2] - gzN) / f[2];
-        const outerS = clamp(avail / (3.0 * k), 0.15, 1), innerS = clamp(avail / (1.8 * k), 0.15, 1);
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-        gl.depthMask(false);
-        this._setMesh(gl, mu, m4basis(fpos, scale(f, 3.0 * flick * outerS), scale(r, 0.36), scale(u, 0.36), k), { emissive: 1, alpha: 0.42 });
-        draw(this.meshFlameOuter);
-        this._setMesh(gl, mu, m4basis(fpos, scale(f, 1.75 * flick * innerS), scale(r, 0.22), scale(u, 0.22), k), { emissive: 1, alpha: 0.88 });
-        draw(this.meshFlameInner);
-        gl.depthMask(true);
-        gl.disable(gl.BLEND);
-      } else if (stage === "CRUISE" || stage === "TERMINAL") {
-        const thr = clamp(frame.ctrl?.throttle ?? 0.72, 0.25, 1.0);
-        const flick = 0.92 + 0.08 * Math.sin(now * 73);
-        const tpos = add(pos, scale(f, TAIL * k));
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-        gl.depthMask(false);
-        this._setMesh(gl, mu, m4basis(tpos, scale(f, (0.85 + 0.65 * thr) * flick), scale(r, 0.15), scale(u, 0.15), k), { emissive: 1, alpha: 0.65 });
-        draw(this.meshTurboCore);
-        gl.depthMask(true);
-        gl.disable(gl.BLEND);
-      }
+      const flick = 0.86 + 0.18 * Math.sin(now * 47) + 0.10 * Math.sin(now * 89 + 1.7) + 0.06 * Math.sin(now * 211);
+      const fpos = add(pos, scale(f, NOZZLE_X * k));
+      let avail = Infinity;
+      const gzN = this._groundZAt(fpos[0], fpos[1]);
+      if (gzN != null && f[2] > 0.02) avail = Math.max(0, fpos[2] - gzN) / f[2];
+      const outerS = clamp(avail / (3.0 * k), 0.15, 1), innerS = clamp(avail / (1.8 * k), 0.15, 1);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.depthMask(false);
+      this._setMesh(gl, mu, m4basis(fpos, scale(f, 3.0 * flick * outerS), scale(r, 0.36), scale(u, 0.36), k), { emissive: 1, alpha: 0.42 });
+      draw(this.meshFlameOuter);
+      this._setMesh(gl, mu, m4basis(fpos, scale(f, 1.75 * flick * innerS), scale(r, 0.22), scale(u, 0.22), k), { emissive: 1, alpha: 0.88 });
+      draw(this.meshFlameInner);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
     }
   }
 
@@ -1297,19 +1286,19 @@ export class Viewer3D {
 
     const distScale = clamp(this._sm.dist * 0.0055, 2.5, 420);
 
-    // 1. Planned route corridor (dashed cobalt ribbon in 3D space)
-    if (this.plan && this.plan.length > 1) {
+    // 1. Planned route corridor (solid cobalt ribbon in 3D space)
+    if (this.showPlanned && this.plan && this.plan.length > 1) {
       const colP = hexToRgb01(cssVar("--c-planned"), [0.28, 0.48, 0.85]);
       // Decimate very dense trajectories slightly for ultra-fast GPU upload
       const stride = Math.max(1, Math.floor(this.plan.length / 450));
       const pts = [];
       for (let i = 0; i < this.plan.length; i += stride) pts.push(this.plan[i]);
       if (pts[pts.length - 1] !== this.plan[this.plan.length - 1]) pts.push(this.plan[this.plan.length - 1]);
-      addRibbon(pts, () => distScale * 0.85, () => [colP[0], colP[1], colP[2], 0.72], true);
+      addRibbon(pts, () => distScale * 0.85, () => [colP[0], colP[1], colP[2], 0.82], false);
     }
 
     // 2. Flown flight path (solid stage-colored glowing 3D ribbon)
-    if (this.path.length > 1) {
+    if (this.showFlown && this.path.length > 1) {
       const colBoost = hexToRgb01(cssVar("--c-boost"), [0.60, 0.45, 0.82]);
       const colCruise = hexToRgb01(cssVar("--c-actual"), [0.12, 0.72, 0.62]);
       const colTerm = hexToRgb01(cssVar("--c-terminal"), [0.90, 0.35, 0.32]);
@@ -1436,17 +1425,12 @@ export class Viewer3D {
         quad(ringQ, [pos[0], pos[1], groundZ + Math.max(3, k * 0.1)], [ringR, 0, 0], [0, ringR, 0], ringCol);
       }
 
-      // Nozzle glow (Booster hot flare OR Turbofan subtle blue-orange shimmer)
-      if (!destroyed && this.cameraMode !== "seeker") {
-        if (frame.stage === "BOOST") {
-          const flick = 0.82 + 0.18 * Math.sin(now * 61 + 2.2);
-          const fpos = add(pos, scale(f, NOZZLE_X * k));
-          puff(addQ, fpos, k * 1.35 * flick, [1.0, 0.58, 0.22, 0.65]);
-          puff(addQ, fpos, k * 0.55, [1.0, 0.95, 0.78, 0.90]);
-        } else if (frame.stage === "CRUISE" || frame.stage === "TERMINAL") {
-          const tpos = add(pos, scale(f, (TAIL - 0.15) * k));
-          puff(addQ, tpos, k * 0.42, [0.45, 0.78, 1.0, 0.42]);
-        }
+      // Booster nozzle flare during BOOST only (turbofan cruise has no flame)
+      if (!destroyed && this.cameraMode !== "seeker" && frame.stage === "BOOST") {
+        const flick = 0.82 + 0.18 * Math.sin(now * 61 + 2.2);
+        const fpos = add(pos, scale(f, NOZZLE_X * k));
+        puff(addQ, fpos, k * 1.35 * flick, [1.0, 0.58, 0.22, 0.65]);
+        puff(addQ, fpos, k * 0.55, [1.0, 0.95, 0.78, 0.90]);
       }
 
       // Volumetric booster smoke plume

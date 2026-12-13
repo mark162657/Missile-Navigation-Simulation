@@ -1,187 +1,76 @@
-# Web Control Terminal
+# Missile GNC Studio (Native Rust / wgpu Frontend + Python Simulation Bridge)
 
-A browser-based mission-control frontend for the missile-guidance simulator. It
-provides Planning, Mission Control, and Final Report workspaces with a tactical
-map, lightweight 3D viewer, telemetry instruments, replay, and live simulation.
-
-The browser UI is plain ES-module JavaScript and CSS. Node.js and npm are not
-required.
-
-## Prerequisites
-
-- 64-bit Python 3.10 or newer. Use the same interpreter for installation,
-  compiling the pathfinder, and launching the frontend.
-- CMake 3.15 or newer.
-- A C++14 compiler:
-  - Windows: Visual Studio Build Tools with **Desktop development with C++** and
-    a Windows SDK.
-  - macOS: Xcode Command Line Tools (`xcode-select --install`).
-  - Linux: GCC or Clang and Python development headers.
-- A GeoTIFF DEM in `data/dem/` and a missile profile in `data/missiles/`.
-
-## Python modules
-
-Installing `frontend/requirements.txt` installs every direct module needed by
-the web terminal and live simulator:
-
-- `fastapi` - HTTP and WebSocket application.
-- `pydantic` - API request validation.
-- `uvicorn[standard]` - ASGI server, reload watcher, and WebSocket support.
-- `numpy` - simulation, navigation, and terrain arrays.
-- `rasterio` - GeoTIFF DEM reading and coordinate transforms.
-- `scipy` - B-spline trajectory generation.
-- `matplotlib` - terrain colour and hillshade utilities imported by the DEM
-  loader.
-- `pybind11` - Python bindings and CMake integration for the C++ pathfinder.
-
-Their transitive packages are installed automatically. Node.js and npm are not
-part of the frontend toolchain.
-
-## Create an isolated Python environment
-
-Run these commands from the project root.
-
-### Windows PowerShell
-
-```powershell
-python --version
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r frontend\requirements.txt
-```
-
-If PowerShell blocks activation, activation is optional; use
-`.\.venv\Scripts\python.exe` in place of `python` for every command below.
-
-### macOS or Linux
-
-```bash
-python3 --version
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r frontend/requirements.txt
-```
-
-## Build the native pathfinder
-
-The generated module is interpreter- and platform-specific (`.pyd` on Windows,
-`.so` on macOS/Linux). Do not copy it between operating systems or Python minor
-versions; rebuild it locally.
-
-### Windows PowerShell
-
-Make sure `cmake` is on `PATH`. A normal PowerShell terminal works when CMake
-and Visual Studio Build Tools are installed correctly; otherwise use the
-**x64 Native Tools Command Prompt for Visual Studio**.
-
-```powershell
-$pythonExe = python -c "import sys; print(sys.executable)"
-cmake -S src\missile\planning\cpp -B src\missile\planning\cpp\build "-DPython3_EXECUTABLE=$pythonExe"
-cmake --build src\missile\planning\cpp\build --config Release
-```
-
-### macOS or Linux
-
-```bash
-python_exe="$(python -c 'import sys; print(sys.executable)')"
-cmake -S src/missile/planning/cpp -B src/missile/planning/cpp/build -DPython3_EXECUTABLE="$python_exe"
-cmake --build src/missile/planning/cpp/build --config Release
-```
-
-CMake copies the compiled module into `src/missile/planning/`, where Python can
-import it. Confirm the import with:
-
-```bash
-python -c "import sys; sys.path.insert(0, 'src'); from missile.planning import missile_backend; print('pathfinder ready')"
-```
-
-## Run the frontend
-
-```bash
-python frontend/run.py             # http://127.0.0.1:8000
-python frontend/run.py --reload    # development auto-reload
-```
-
-On Windows without environment activation:
-
-```powershell
-.\.venv\Scripts\python.exe frontend\run.py
-```
-
-Everything is served from `http://127.0.0.1:8000`.
-
-## Troubleshooting
-
-### `ModuleNotFoundError`
-
-Install `frontend/requirements.txt` with the exact Python interpreter used to
-launch `frontend/run.py`. IDEs such as PyCharm may select a different interpreter
-from the terminal.
-
-### C++ pathfinding engine is unavailable
-
-Rebuild the extension with the same active Python environment. On Windows,
-include `--config Release`. Check that a `missile_backend*.pyd` or
-`missile_backend*.so` exists under `src/missile/planning/`.
-
-### CMake or compiler not found
-
-- Windows: install CMake and Visual Studio Build Tools, then open a new terminal.
-- macOS: install CMake and Xcode Command Line Tools.
-- Linux: install CMake, a compiler, and your distribution's Python development
-  package.
-
-### Planning hangs or the process runs out of memory
-
-Merged DEMs are very large. The simulator currently loads full terrain arrays
-more than once during live operation. Start with the smallest available DEM to
-validate setup, then use large tiles only on a machine with sufficient RAM.
-
-The Planning screen selects the smallest available tile initially and warns when
-a selected terrain exceeds 500 million pixels. This behaviour is identical on
-Windows, macOS, and Linux.
+A cross-platform (**macOS & Windows**) native desktop workstation for mission planning, live 3D/2D flight control, and post-flight debrief — built with **Pure Rust (`egui` / `eframe` + `wgpu` on Metal / DX12 / Vulkan)** paired with a lightweight local Python simulation bridge (`FastAPI` + `uvicorn`). Zero Electron, zero Node.js.
 
 ## Architecture
 
 ```text
 frontend/
-|-- run.py                 FastAPI/uvicorn launcher
-|-- requirements.txt      Complete direct Python dependencies
-|-- backend/
-|   |-- app.py             REST API and live WebSocket
-|   |-- bootstrap.py       Adds ../src to Python's import path
-|   |-- native_backend.py  Cross-platform native-module preflight
-|   |-- dem_service.py     Downsampled DEM grids and elevation queries
-|   |-- catalog.py         Profiles, recorded flights, and results
-|   |-- frames.py          Shared replay/live telemetry frame
-|   |-- planning.py        C++ A* and B-spline route planning
-|   `-- live_runner.py     Non-interactive live simulation adapter
-`-- web/
-    |-- index.html
-    |-- css/
-    `-- js/
+├── run.py                  Unified launcher (native Rust app by default, --backend-only, --web)
+├── requirements.txt        Python runtime dependencies for the simulation bridge
+├── backend/                Lightweight local FastAPI/WebSocket simulation & pathfinding bridge
+│   ├── app.py              REST API + bidirectional /ws/live (pause, resume, live speed, abort)
+│   ├── dem_service.py      GeoTIFF metadata & .f32.npy memmap cache builder
+│   ├── planning.py         Rust CFA* and C++ A* route planner adapter
+│   ├── live_runner.py      500 Hz simulation runner with live pause/speed & propulsion telemetry
+│   └── catalog.py          Cached mission summaries & profile persistence
+└── app/                    Native Pure Rust desktop application (egui + wgpu)
+    ├── Cargo.toml
+    └── src/
+        ├── dem_mmap.rs     Zero-copy memmap2 reader for .f32.npy DEMs + ocean/Caspian water mask
+        ├── tile_cache.rs   Async XYZ basemap tile cache (disk + RAM) & 3D satellite mosaic stitcher
+        ├── log_store.rs    Parallel (rayon) native scanner/loader for data/logs/*.csv & data/results/*.json
+        ├── viewer3d/       Reversed-Z 4× MSAA wgpu 3D engine (satellite-draped terrain, animated ocean
+        │                   Fresnel water, atmospheric sky, PBR Tomahawk, booster separation, ribbons)
+        ├── widgets/        GPU 2D tactical map, vector PFD, synchronized egui_plot charts
+        └── screens/        Planning, Mission Control, and Final Report workspaces
 ```
 
-## API
+## Quick Start (macOS & Windows)
 
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/api/dems` | DEM tiles and bounds |
-| GET | `/api/dems/{name}/grid` | Downsampled elevation grid |
-| GET | `/api/dems/{name}/elevation?lat=&lon=` | Point elevation |
-| GET | `/api/profiles` | Missile profiles |
-| GET | `/api/missions` | Recorded-flight summaries |
-| GET | `/api/missions/{id}` | Full telemetry and verdict |
-| GET | `/api/results` | Saved verdicts |
-| POST | `/api/plan` | A* and spline route planning |
-| WS | `/ws/live` | Live simulation telemetry |
+### 1. Prerequisites
+- **Rust toolchain** (`rustup`, Edition 2024 / Cargo 1.85+)
+- **Python 3.10+** with `pip install -r frontend/requirements.txt` and compiled native pathfinder(s) (see root [README.md](../README.md))
 
-## Notes and limits
+### 2. Build & Launch
 
-- Recorded-flight replay does not require the native pathfinder.
-- Live planning and live simulation require the compiled native pathfinder.
-- The map hillshade is derived from the local DEM, so it works offline.
-- Recorded telemetry includes kinematic state; detailed autopilot/PID signals
-  are available only on the live stream.
+From the project root:
+
+```bash
+# Build release binary once (macOS Metal / Windows DX12-Vulkan)
+cargo build --release --manifest-path frontend/app/Cargo.toml
+
+# Launch the native app (automatically starts and manages the local Python simulation bridge)
+python3 frontend/run.py
+```
+
+On Windows PowerShell:
+
+```powershell
+cargo build --release --manifest-path frontend\app\Cargo.toml
+python frontend\run.py
+```
+
+You can also run the Rust app directly:
+
+```bash
+cargo run --release --manifest-path frontend/app/Cargo.toml
+```
+
+### Additional Launch Modes
+- `python3 frontend/run.py --backend-only` — run only the FastAPI simulation bridge (`http://127.0.0.1:8000`)
+- `python3 frontend/run.py --web` — serve the legacy browser UI on `http://127.0.0.1:8000`
+
+## Key Capabilities
+
+- **High-Craft 3D Viewer (`wgpu` Reversed-Z + 4× MSAA):**
+  - High-resolution focused corridor DEM terrain read directly from `.f32.npy` via `memmap2`.
+  - Real Esri **Satellite imagery draped onto 3D terrain** with exact Web Mercator UVs + **animated Fresnel ocean/sea water** (accurately detects sea-level ocean and sub-sea-level basins such as the Caspian Sea — never renders ocean as grass).
+  - Switchable terrain styles (`Satellite`, `Hybrid`, `Topo Relief` offline, `Tactical` dark contours), lighting presets (`Daylight`, `Golden Hour`, `Overcast`, `Dusk`), live vertical exaggeration (`1.0×–3.0×`), and 5 cameras (`Chase`, `Orbit`, `Seeker` with HUD reticle, `Overview`, `Free` WASD).
+- **Unified GPU 2D Tactical Map:**
+  - Blendable Satellite / Topographic / OpenTopo / Dark basemaps + adjustable full-resolution local DEM hillshade & contours overlay (works 100% offline in DEM mode).
+  - Draggable Launch/Target pins, instant cursor MSL elevation, metric scale bar, target blast-radius ring, EKF estimated vs. true track, and TERCOM fix markers.
+- **Planning, Mission Control & Final Report:**
+  - Planning includes interactive **Route Elevation Profile** (hover-synced to 2D & 3D), **3D Preview** before launch, and full Rust CFA\* / C++ A\* controls + profile editor.
+  - Mission Control supports **live Pause / Resume** and **dynamic mid-flight speed changes (`0.5×–20×`)**, vector PFD, live Kalman/TERCOM/PID/Propulsion monitor, and 2×2 deviation plots.
+  - Final Report indexes all flight logs in parallel (`rayon`), supports **side-by-side 2-flight comparison**, synchronized click-to-scrub debrief charts, and native JSON report export.

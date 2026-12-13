@@ -37,10 +37,40 @@ def list_dems() -> list[dict]:
     for tif in sorted(DEM_DIR.glob("*.tif")):
         try:
             meta = _dem_meta_cached(tif)
-            out.append({k: v for k, v in meta.items() if not k.startswith("_")})
+            item = {k: v for k, v in meta.items() if not k.startswith("_")}
+            cache_path = CACHE_DIR / (tif.stem + _CACHE_SUFFIX)
+            fresh = False
+            if cache_path.exists():
+                try:
+                    fresh = cache_path.stat().st_mtime >= tif.stat().st_mtime
+                except OSError:
+                    fresh = False
+            item["tif_path"] = str(tif.resolve())
+            item["cache_path"] = str(cache_path.resolve())
+            item["cache_ready"] = fresh
+            item["transform"] = list(meta["_transform"])
+            out.append(item)
         except Exception as exc:  # noqa: BLE001 - surface a broken tile, keep the rest
             out.append({"name": tif.name, "error": str(exc)})
     return out
+
+
+def ensure_cache(name: str) -> dict:
+    """Build or verify the .f32.npy memmap cache for a DEM tile via DEMLoader."""
+    from . import bootstrap  # noqa: F401
+    from terrain.dem_loader import DEMLoader
+
+    path = _resolve(name)
+    loader = DEMLoader(path)
+    meta = _dem_meta_cached(path)
+    cache_path = CACHE_DIR / (path.stem + _CACHE_SUFFIX)
+    item = {k: v for k, v in meta.items() if not k.startswith("_")}
+    item["tif_path"] = str(path.resolve())
+    item["cache_path"] = str(cache_path.resolve())
+    item["cache_ready"] = cache_path.exists()
+    item["transform"] = list(meta["_transform"])
+    item["shape"] = [int(loader.shape[0]), int(loader.shape[1])]
+    return item
 
 
 def _dem_meta_cached(path: Path) -> dict:

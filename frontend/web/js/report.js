@@ -75,7 +75,21 @@ export class ReportScreen {
         el("div", { class: "instr__controls" }, [
           camSeg,
           icon("center_focus_strong", "Recenter Chase view", () => this.viewer?.resetView()),
-          icon("terrain", "Toggle terrain", () => { this.viewer.showTerrain = !this.viewer.showTerrain; this.viewer.invalidate(); }),
+          icon("route", "Toggle planned trajectory", (e) => {
+            this.viewer.showPlanned = !this.viewer.showPlanned;
+            e.currentTarget.style.opacity = this.viewer.showPlanned ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
+          icon("timeline", "Toggle flown flight path", (e) => {
+            this.viewer.showFlown = !this.viewer.showFlown;
+            e.currentTarget.style.opacity = this.viewer.showFlown ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
+          icon("terrain", "Toggle terrain", (e) => {
+            this.viewer.showTerrain = !this.viewer.showTerrain;
+            e.currentTarget.style.opacity = this.viewer.showTerrain ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
           icon("open_in_full", "Fullscreen 3D replay", () => {
             this.viewerPane.classList.toggle("is-fullscreen-pane");
             requestAnimationFrame(() => this.viewer?.invalidate());

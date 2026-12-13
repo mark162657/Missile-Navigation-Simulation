@@ -49,3 +49,7 @@ data/dem/cache
 tests/results
 tests/navigation
 
+# Experimental standalone macOS SwiftUI frontend
+frontend_macos/
+
+

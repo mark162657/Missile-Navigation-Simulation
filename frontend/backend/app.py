@@ -53,6 +53,16 @@ async def get_dem_grid(name: str, max_size: int = 180):
         raise HTTPException(404, str(exc)) from exc
 
 
+@app.post("/api/dems/{name}/ensure_cache")
+async def post_dem_ensure_cache(name: str):
+    try:
+        return await asyncio.to_thread(dem_service.ensure_cache, name)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+
+
 @app.get("/api/dems/{name}/elevation")
 async def get_dem_elevation(name: str, lat: float, lon: float):
     try:
@@ -99,21 +109,29 @@ def post_profile(req: ProfileRequest):
 
 
 @app.get("/api/missions")
-def get_missions() -> list[dict]:
-    return catalog.list_missions()
+async def get_missions() -> list[dict]:
+    return await asyncio.to_thread(catalog.list_missions)
 
 
 @app.get("/api/missions/{mission_id}")
-def get_mission(mission_id: str):
-    data = catalog.load_flightlog(mission_id)
+async def get_mission(mission_id: str):
+    data = await asyncio.to_thread(catalog.load_flightlog, mission_id)
     if data is None:
         raise HTTPException(404, f"No recorded flight: {mission_id}")
     return data
 
 
+@app.delete("/api/missions/{mission_id}")
+async def delete_mission(mission_id: str):
+    ok = await asyncio.to_thread(catalog.delete_mission, mission_id)
+    if not ok:
+        raise HTTPException(404, f"No recorded flight: {mission_id}")
+    return {"deleted": mission_id}
+
+
 @app.get("/api/results")
-def get_results() -> list[dict]:
-    return catalog.list_results()
+async def get_results() -> list[dict]:
+    return await asyncio.to_thread(catalog.list_results)
 
 
 # --------------------------------------------------------------------------- #
@@ -157,6 +175,8 @@ async def post_plan(req: PlanRequest):
 # --------------------------------------------------------------------------- #
 @app.websocket("/ws/live")
 async def ws_live(ws: WebSocket):
+    import json
+
     await ws.accept()
     try:
         spec = await ws.receive_json()
@@ -164,38 +184,79 @@ async def ws_live(ws: WebSocket):
         await _safe_close(ws)
         return
 
+    from .live_runner import LiveControl
+
     profile_name = spec.get("profile")
     config = spec.get("config") or {}
-    loop = asyncio.get_running_loop()
-    q: "queue.Queue[dict | None]" = queue.Queue(maxsize=512)
-    stop = threading.Event()
+    initial_speed = float(config.get("view_factor") or 1.0)
+    ctrl = LiveControl(initial_speed)
+    q: "queue.Queue[dict | None]" = queue.Queue(maxsize=256)
+
+    def safe_put(item: dict | None) -> None:
+        """Backpressure-safe enqueue from the simulation worker thread."""
+        while not ctrl.is_stopped() or item is None:
+            try:
+                q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                if item is None:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                continue
 
     def worker() -> None:
         from . import live_runner
 
         def emit_log(msg: str) -> None:
-            loop.call_soon_threadsafe(q.put_nowait, {"type": "log", "line": msg})
+            safe_put({"type": "log", "line": msg})
 
         try:
             for item in live_runner.iter_frames(
-                profile_name, config, on_log=emit_log, should_stop=stop.is_set
+                profile_name, config, on_log=emit_log, control=ctrl
             ):
-                loop.call_soon_threadsafe(q.put_nowait, item)
+                safe_put(item)
         except Exception as exc:  # noqa: BLE001
-            loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": str(exc)})
+            safe_put({"type": "error", "message": str(exc)})
         finally:
-            loop.call_soon_threadsafe(q.put_nowait, None)
+            safe_put(None)
 
     thread = threading.Thread(target=worker, name="sim-worker", daemon=True)
     thread.start()
 
     async def watch_client() -> None:
-        """A client message (or disconnect) requests a stop."""
+        """Handle bidirectional commands: pause, resume, speed, stop."""
         try:
             while True:
-                await ws.receive_text()
+                raw = await ws.receive_text()
+                text = raw.strip()
+                if not text:
+                    continue
+                if text.lower() == "stop":
+                    ctrl.request_stop()
+                    return
+                try:
+                    cmd = json.loads(text)
+                except ValueError:
+                    ctrl.request_stop()
+                    return
+                action = str(cmd.get("cmd") or "").lower()
+                if action == "stop":
+                    ctrl.request_stop()
+                    return
+                elif action == "pause":
+                    ctrl.set_paused(True)
+                    safe_put({"type": "state", "paused": True})
+                elif action == "resume":
+                    ctrl.set_paused(False)
+                    safe_put({"type": "state", "paused": False})
+                elif action == "speed":
+                    factor = float(cmd.get("factor", 1.0))
+                    applied = ctrl.set_speed(factor)
+                    safe_put({"type": "state", "speed": applied})
         except Exception:  # noqa: BLE001
-            stop.set()
+            ctrl.request_stop()
 
     watcher = asyncio.create_task(watch_client())
     try:
@@ -206,10 +267,10 @@ async def ws_live(ws: WebSocket):
             try:
                 await ws.send_json(item)
             except Exception:  # noqa: BLE001 - client vanished mid-stream
-                stop.set()
+                ctrl.request_stop()
                 break
     finally:
-        stop.set()
+        ctrl.request_stop()
         watcher.cancel()
         await _safe_close(ws)
 

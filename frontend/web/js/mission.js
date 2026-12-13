@@ -118,7 +118,21 @@ export class MissionScreen {
         el("div", { class: "instr__controls" }, [
           camSeg,
           icon("center_focus_strong", "Recenter Chase view", () => this.viewer?.resetView()),
-          icon("terrain", "Toggle terrain mesh", () => { this.viewer.showTerrain = !this.viewer.showTerrain; this.viewer.invalidate(); }),
+          icon("route", "Toggle planned trajectory", (e) => {
+            this.viewer.showPlanned = !this.viewer.showPlanned;
+            e.currentTarget.style.opacity = this.viewer.showPlanned ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
+          icon("timeline", "Toggle flown flight path", (e) => {
+            this.viewer.showFlown = !this.viewer.showFlown;
+            e.currentTarget.style.opacity = this.viewer.showFlown ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
+          icon("terrain", "Toggle terrain mesh", (e) => {
+            this.viewer.showTerrain = !this.viewer.showTerrain;
+            e.currentTarget.style.opacity = this.viewer.showTerrain ? "1" : "0.42";
+            this.viewer.invalidate();
+          }),
           icon("open_in_full", "Toggle fullscreen 3D view", () => {
             this.viewerPane.classList.toggle("is-fullscreen-pane");
             this._invalidateViews();
@@ -127,7 +141,7 @@ export class MissionScreen {
         el("div", { class: "instr__hud instr__hud--br", html: "<b>Drag</b> orbit · <b>scroll</b> zoom" }),
         this.viewHud,
         el("div", { class: "instr__legend" }, [
-          leg("--c-planned", "Planned", true),
+          leg("--c-planned", "Planned", false),
           leg("--c-boost", "Boost"),
           leg("--c-actual", "Cruise"),
           leg("--c-terminal", "Terminal"),

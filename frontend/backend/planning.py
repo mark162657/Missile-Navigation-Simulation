@@ -9,8 +9,39 @@ the FastAPI event loop.
 from __future__ import annotations
 
 import inspect
+import math
 import threading
 import time
+
+
+def _route_stats(points: list[list[float]], start_gps, target_gps) -> dict:
+    """Compute horizontal route length, direct distance, and elevation range."""
+    route_len = 0.0
+    min_z = float("inf")
+    max_z = float("-inf")
+    for i, p in enumerate(points):
+        z = p[2]
+        if z < min_z:
+            min_z = z
+        if z > max_z:
+            max_z = z
+        if i > 0:
+            prev = points[i - 1]
+            m_lat = 111_320.0
+            m_lon = 111_320.0 * math.cos(math.radians(prev[0]))
+            route_len += math.hypot((p[0] - prev[0]) * m_lat, (p[1] - prev[1]) * m_lon)
+    m_lat = 111_320.0
+    m_lon = 111_320.0 * math.cos(math.radians(0.5 * (float(start_gps[0]) + float(target_gps[0]))))
+    direct = math.hypot(
+        (float(target_gps[0]) - float(start_gps[0])) * m_lat,
+        (float(target_gps[1]) - float(start_gps[1])) * m_lon,
+    )
+    return {
+        "route_length_m": round(route_len, 1),
+        "direct_distance_m": round(direct, 1),
+        "min_elev_m": round(min_z, 1) if min_z != float("inf") else 0.0,
+        "max_elev_m": round(max_z, 1) if max_z != float("-inf") else 0.0,
+    }
 
 from . import bootstrap  # noqa: F401 - side effect: puts src/ on sys.path
 from .native_backend import DEFAULT_ENGINE, require_pathfinder_backend
@@ -162,6 +193,7 @@ def _run_rust_plan(
     log.append(f"[done] Rust {algo} total {time.time() - t0:.2f}s")
 
     points = [[float(p[0]), float(p[1]), float(p[2])] for p in traj]
+    stats = _route_stats(points, start_gps, target_gps)
     return {
         "dem": dem_name,
         "engine": "rust",
@@ -176,6 +208,7 @@ def _run_rust_plan(
         "trajectory": points,
         "log": log,
         "elapsed_s": round(time.time() - t0, 3),
+        **stats,
     }
 
 
@@ -216,6 +249,7 @@ def _run_cpp_plan(
     log.append(f"[done] C++ A* total {time.time() - t0:.2f}s")
 
     points = [[float(p[0]), float(p[1]), float(p[2])] for p in traj]
+    stats = _route_stats(points, start_gps, target_gps)
     return {
         "dem": dem_name,
         "engine": "cpp",
@@ -230,4 +264,5 @@ def _run_cpp_plan(
         "trajectory": points,
         "log": log,
         "elapsed_s": round(time.time() - t0, 3),
+        **stats,
     }

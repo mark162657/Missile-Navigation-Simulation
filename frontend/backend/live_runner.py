@@ -11,11 +11,52 @@ frame rather than a crash.
 """
 from __future__ import annotations
 
+import math
+import threading
 import time
 from typing import Callable, Iterator
 
 from . import bootstrap  # noqa: F401 - puts src/ on sys.path
 from .native_backend import DEFAULT_ENGINE, normalize_engine, require_pathfinder_backend
+
+
+class LiveControl:
+    """Thread-safe runtime control handle for an active live simulation stream."""
+
+    def __init__(self, initial_speed: float = 1.0) -> None:
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._paused = False
+        self._speed = max(0.05, min(float(initial_speed), 50.0))
+        self._generation = 0
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    def is_stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            if self._paused != paused:
+                self._paused = paused
+                self._generation += 1
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def set_speed(self, factor: float) -> float:
+        clamped = max(0.05, min(float(factor), 50.0))
+        with self._lock:
+            if abs(self._speed - clamped) > 1e-6:
+                self._speed = clamped
+                self._generation += 1
+            return self._speed
+
+    def snapshot(self) -> tuple[bool, float, int]:
+        with self._lock:
+            return self._paused, self._speed, self._generation
 
 
 def _import_simulation():
@@ -104,6 +145,25 @@ def _live_telemetry(sim, state) -> dict:
         if kf is not None:
             out["kalman"] = _kalman_dict(kf)
 
+    dyn = getattr(sim, "dynamics", None)
+    if dyn is not None:
+        eng = getattr(dyn, "engine", None)
+        prop: dict = {}
+        try:
+            prop["mass_kg"] = float(dyn.current_mass_kg)
+        except Exception:  # noqa: BLE001
+            pass
+        if eng is not None:
+            prop["fuel_kg"] = float(getattr(eng, "fuel_remaining_kg", 0.0))
+            prop["fuel_capacity_kg"] = float(getattr(eng, "fuel_capacity_kg", 0.0))
+        spd = math.hypot(state.vel_east, state.vel_north, state.vel_up)
+        # Approximate ISA speed of sound at altitude
+        temp_k = max(216.65, 288.15 - 0.0065 * max(0.0, float(state.true_alt)))
+        a_sound = math.sqrt(1.4 * 287.05 * temp_k)
+        prop["mach"] = float(spd / max(1.0, a_sound))
+        if prop:
+            out["prop"] = prop
+
     return out
 
 
@@ -170,16 +230,11 @@ def iter_frames(
     emit_dt: float = 0.1,
     on_log: Callable[[str], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    control: LiveControl | None = None,
 ) -> Iterator[dict]:
     """Yield a telemetry frame roughly every `emit_dt` sim-seconds.
 
-    Also yields a leading {'type': 'planning'} log frame while the route is being
-    computed, then {'type': 'frame'} telemetry until impact / timeout.
-
-    The core simulation runs as fast as possible (realtime_factor=0), but the
-    emitter here paces frame *output* to wall-clock so the browser sees the
-    mission unfold at real time (`view_factor` sim-seconds per real second). If
-    the sim is too heavy to keep up, no delay is added and it simply runs slower.
+    Supports live pause/resume and dynamic speed adjustments via `control`.
     """
     precomputed = cfg.get("trajectory")
     engine_key = normalize_engine(cfg.get("engine", DEFAULT_ENGINE))
@@ -192,7 +247,6 @@ def iter_frames(
 
     from missile.config_store import get_profile
     from missile.profile import MissileProfile
-    from missile.state import FlightStage
 
     from . import planning
     from .frames import frame_from_state
@@ -200,6 +254,9 @@ def iter_frames(
     def log(msg: str) -> None:
         if on_log:
             on_log(msg)
+
+    def stopped() -> bool:
+        return bool((should_stop and should_stop()) or (control and control.is_stopped()))
 
     profile: MissileProfile | None = get_profile(profile_name)
     if profile is None:
@@ -233,6 +290,10 @@ def iter_frames(
         sim.trajectory = np.asarray(plan["trajectory"], dtype=float)
         log(f"[plan] trajectory ready: {len(sim.trajectory):,} waypoints")
 
+    if stopped():
+        log("[abort] stopped by operator")
+        return
+
     dem = sim.pathfinding.dem_loader
     # Ensure launch altitude sits cleanly on the launch rail above exact DEM ground
     # so rounding or steep slopes never trigger an immediate t=0.002s CFIT.
@@ -257,18 +318,41 @@ def iter_frames(
     next_emit = 0.0
     csv_path = None
 
-    # Wall-clock pacing: hold each emitted frame until real time catches up to
-    # sim_time / view_factor, so the mission plays at (roughly) real time.
-    view_factor = _opt_float(cfg.get("view_factor"), 1.0) or 1.0
-    view_factor = max(0.05, min(float(view_factor), 50.0))
-    wall_start = time.perf_counter()
+    initial_vf = _opt_float(cfg.get("view_factor"), 1.0) or 1.0
+    if control is None:
+        control = LiveControl(initial_vf)
+    else:
+        control.set_speed(initial_vf)
 
-    def pace_to(sim_t: float) -> None:
-        if view_factor <= 0:
-            return
-        delay = (sim_t / view_factor) - (time.perf_counter() - wall_start)
-        if delay > 0:
-            time.sleep(min(delay, 1.0))  # cap a single sleep so aborts stay responsive
+    wall_anchor = time.perf_counter()
+    sim_anchor = 0.0
+    _, last_speed, last_gen = control.snapshot()
+
+    def pace_to(sim_t: float) -> bool:
+        """Throttle emission to live view speed; honors pause/resume/speed changes.
+        Returns False if aborted while paused/waiting."""
+        nonlocal wall_anchor, sim_anchor, last_speed, last_gen
+        while True:
+            if stopped():
+                return False
+            paused, speed, gen = control.snapshot()
+            if gen != last_gen:
+                wall_anchor = time.perf_counter()
+                sim_anchor = sim_t
+                last_speed = speed
+                last_gen = gen
+            if paused:
+                time.sleep(0.03)
+                wall_anchor = time.perf_counter()
+                sim_anchor = sim_t
+                continue
+            if speed <= 0:
+                return True
+            target_wall = wall_anchor + (sim_t - sim_anchor) / speed
+            delay = target_wall - time.perf_counter()
+            if delay <= 0.001:
+                return True
+            time.sleep(min(delay, 0.04))
 
     def build_frame() -> dict:
         ground = dem.get_elevation(sim.state.true_lat, sim.state.true_lon)
@@ -279,14 +363,23 @@ def iter_frames(
 
     try:
         while sim._alive():
-            if should_stop and should_stop():
+            if stopped():
                 log("[abort] stopped by operator")
-                sim._log_flight(force=True)  # capture the last tick before bailing
+                sim._log_flight(force=True)
                 return
+            if control.is_paused():
+                if not pace_to(sim.sim_time):
+                    log("[abort] stopped by operator")
+                    sim._log_flight(force=True)
+                    return
+                continue
             sim.step()
             sim._log_flight()  # rate-limited internally to interval_s
             if sim.sim_time + 1e-9 >= next_emit:
-                pace_to(sim.sim_time)  # real-time throttle before releasing the frame
+                if not pace_to(sim.sim_time):
+                    log("[abort] stopped by operator")
+                    sim._log_flight(force=True)
+                    return
                 yield {"type": "frame", "frame": build_frame()}
                 next_emit += emit_dt
 

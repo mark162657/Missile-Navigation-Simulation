@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#252c38"/>
+      <stop offset="46%" stop-color="#141820"/>
+      <stop offset="100%" stop-color="#0b0e13"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="0.56" cy="0.20" r="0.62">
+      <stop offset="0%" stop-color="#3c4b62" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#141820" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arcGrad" x1="0.24" y1="0.73" x2="0.60" y2="0.41">
+      <stop offset="0%" stop-color="#2c6ce4"/>
+      <stop offset="100%" stop-color="#7ab8ff"/>
+    </linearGradient>
+    <linearGradient id="facetL" x1="0.35" y1="0.55" x2="0.78" y2="0.24">
+      <stop offset="0%" stop-color="#dce4f0"/>
+      <stop offset="100%" stop-color="#fdfeff"/>
+    </linearGradient>
+    <linearGradient id="facetR" x1="0.42" y1="0.62" x2="0.78" y2="0.28">
+      <stop offset="0%" stop-color="#8692a4"/>
+      <stop offset="100%" stop-color="#b6c0d0"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="100" y="100" width="824" height="824" rx="188" ry="188"/>
+    </clipPath>
+    <filter id="tileShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="15" stdDeviation="24" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+    <filter id="markShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="6" dy="16" stdDeviation="16" flood-color="#000000" flood-opacity="0.52"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#tileShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="188" ry="188" fill="url(#bg)"/>
+  </g>
+  <g clip-path="url(#squircle)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#topGlow)"/>
+    <g fill="none" stroke="#9ab0ce" stroke-width="2" opacity="0.08">
+      <ellipse cx="770" cy="745" rx="215" ry="175"/>
+      <ellipse cx="770" cy="745" rx="340" ry="280"/>
+      <ellipse cx="220" cy="295" rx="195" ry="165"/>
+      <ellipse cx="220" cy="295" rx="315" ry="265"/>
+    </g>
+    <path d="M 314 706 C 372 562, 479 491, 570 442" fill="none" stroke="url(#arcGrad)" stroke-width="20" stroke-linecap="round"/>
+    <circle cx="314" cy="706" r="34" fill="#5c9eff" opacity="0.22"/>
+    <circle cx="314" cy="706" r="19" fill="#4c92fc"/>
+    <circle cx="314" cy="706" r="11" fill="#f0f7ff"/>
+    <g filter="url(#markShadow)">
+      <polygon points="755,321 449,405 561,449" fill="url(#facetL)"/>
+      <polygon points="755,321 561,449 558,569" fill="url(#facetR)"/>
+      <line x1="755" y1="321" x2="561" y2="449" stroke="#ffffff" stroke-width="2.2" stroke-opacity="0.55"/>
+    </g>
+    <rect x="101.5" y="101.5" width="821" height="821" rx="186.5" ry="186.5" fill="none" stroke="#e4eefc" stroke-opacity="0.18" stroke-width="2.4"/>
+  </g>
+</svg>
