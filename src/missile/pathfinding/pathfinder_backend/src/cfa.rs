@@ -32,22 +32,25 @@ pub fn cfa_search (
                                    &coarse_mx, &coarse_my, coarse_start, coarse_end,heuristic_weight);
 
     if rough_path.is_empty() {
-        Vec::new()
+        return Vec::new();
     }
-}
+
     // record which block is allowed, so we can request from npy
     let mut allowed_block = vec![false; coarse_rows * coarse_cols];
+
+    for &(br, bc) in &rough_path {
+        allowed_block[br * coarse_cols + bc] = true;
+    }
 
     for pair in rough_path.windows(2) {
         let (r1, c1) = pair[0];
         let (r2, c2) = pair[1];
 
-        if r1 == r2 && c1 == c2 {
-            continue;
-        } else {
+        if r1 != r2 && c1 != c2 {
             allowed_block[r1 * coarse_cols + c2] = true;
             allowed_block[r2 * coarse_cols + c1] = true;
         }
+    }
 
-    return Vec::new()
+    Vec::new()
 }
