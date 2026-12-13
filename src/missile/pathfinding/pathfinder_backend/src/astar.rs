@@ -155,7 +155,7 @@ pub fn search_with_mask(
                     let br = (new_row as usize) / k;
                     let bc = (new_col as usize) / k;
                     if !allowed_block[br * coarse_cols + bc] {
-                        continue;
+                        continue; // if this pixel is not in allowed_block, skip and move on
                     }
                 }
 
