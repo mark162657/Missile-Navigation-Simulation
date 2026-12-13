@@ -27,17 +27,13 @@ def normalize_engine(engine: str | None) -> EngineName:
 
 
 def _rust_cfa_ready() -> bool:
-    """True once Rust Pathfinding.find_path (or rs_pathfinder) accepts k / downsample_k."""
-    try:
-        from missile.pathfinding.pathfinding_backend import Pathfinding
-        params = inspect.signature(Pathfinding.find_path).parameters
-        if "downsample_k" in params or "k" in params:
-            return True
-    except Exception:  # noqa: BLE001
-        pass
+    """True once Rust exposes rs_cfa_pathfinder and Pathfinding.find_path accepts k / downsample_k."""
     try:
         import pathfinder
-        params = inspect.signature(pathfinder.rs_pathfinder).parameters
+        if not hasattr(pathfinder, "rs_cfa_pathfinder"):
+            return False
+        from missile.pathfinding.pathfinding_backend import Pathfinding
+        params = inspect.signature(Pathfinding.find_path).parameters
         return "downsample_k" in params or "k" in params
     except Exception:  # noqa: BLE001
         return False

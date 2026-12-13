@@ -63,12 +63,14 @@ export class PlanningScreen {
 
   _refreshActions() {
     const isRust = this.state.config.engine === "rust";
+    const k = this.state.config.downsample_k;
+    const rustLabel = k > 1 ? `Rust · CFA* (k=${k})` : "Rust · A* (k=1)";
     const engineChip = el("span", {
       class: `chip ${isRust ? "chip--rust" : "chip--cpp"} topbar__engine-chip`,
-      title: isRust ? "Active engine: Rust CFA*" : "Active engine: C++ A*",
+      title: isRust ? `Active engine: ${rustLabel}` : "Active engine: C++ A*",
     }, [
       el("span", { class: "dot" }),
-      el("span", { text: isRust ? `Rust · CFA* (k=${this.state.config.downsample_k})` : "C++ · A*" }),
+      el("span", { text: isRust ? rustLabel : "C++ · A*" }),
     ]);
 
     const launch = el("button", { class: "btn btn--primary btn--sm", disabled: !this.state.plan, onClick: () => this._launch() }, [
@@ -309,9 +311,11 @@ export class PlanningScreen {
     }
     if (this.coarsePreview) {
       const m = this.state.dem?.meta;
-      if (m) {
-        const cr = Math.max(1, Math.floor(m.height / k));
-        const cc = Math.max(1, Math.floor(m.width / k));
+      if (k === 1) {
+        this.coarsePreview.textContent = "Full resolution (CFA* bypassed → Rust A*)";
+      } else if (m) {
+        const cr = Math.ceil(m.height / k);
+        const cc = Math.ceil(m.width / k);
         const resM = (m.resolution_deg * 111320) * k;
         this.coarsePreview.textContent = `Coarse grid: ${nf(cc)} × ${nf(cr)} px · ~${nf(resM)} m/cell`;
       } else {

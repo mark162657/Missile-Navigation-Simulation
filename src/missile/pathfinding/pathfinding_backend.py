@@ -50,12 +50,20 @@ class Pathfinding:
         self.meters_per_x_lookup = np.ascontiguousarray(meters_per_x_raw, dtype=np.float64)
         self.meter_per_y_lookup = np.ascontiguousarray(self.meter_per_y, dtype=np.float64)
 
-    def find_path(self, start: tuple[int, int], end: tuple[int, int], heuristic_weight: float = 1.1) -> list:
+    def find_path(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        heuristic_weight: float = 1.1,
+        downsample_k: int | None = None,
+    ) -> list:
         """
         Args:
             start: (row, col) pixel coordinate of origin
             end: (row, col) pixel coordinate of target
-            heuristic_weight: heuristic inflation factor passed to Rust A*
+            heuristic_weight: heuristic inflation factor passed to Rust search
+            downsample_k: CFA* coarse-grid block size (>= 2 runs Rust CFA*,
+                          None or 1 runs full-resolution Rust A*)
         """
         # Check for nodata: missing data in dem.
         nd = self.dem_loader.nodata
@@ -68,22 +76,47 @@ class Pathfinding:
         if not (0 <= end[0] < self.rows and 0 <= end[1] < self.cols):
             raise ValueError(f"End coordinate out of bounds {self.rows} x {self.cols}: {end}")
 
+        start_pt = (int(start[0]), int(start[1]))
+        end_pt = (int(end[0]), int(end[1]))
+        w = float(heuristic_weight)
+        k = int(downsample_k) if downsample_k is not None else 1
+        if k < 1:
+            raise ValueError(f"downsample_k must be >= 1, got {k}")
+
         start_t = time.time()
-        path = pathfinder.rs_pathfinder(
-            self.dem,
-            self.meters_per_x_lookup,
-            self.meter_per_y_lookup,
-            (int(start[0]), int(start[1])),
-            (int(end[0]), int(end[1])),
-            float(heuristic_weight),
-        )
+        if k >= 2 and hasattr(pathfinder, "rs_cfa_pathfinder"):
+            coarse = self.dem_loader.downsample(k)
+            coarse_arr = np.ascontiguousarray(
+                np.nan_to_num(coarse.data, nan=-9999.0), dtype=np.float32
+            )
+            path = pathfinder.rs_cfa_pathfinder(
+                self.dem,
+                coarse_arr,
+                k,
+                self.meters_per_x_lookup,
+                self.meter_per_y_lookup,
+                start_pt,
+                end_pt,
+                w,
+            )
+        else:
+            path = pathfinder.rs_pathfinder(
+                self.dem,
+                self.meters_per_x_lookup,
+                self.meter_per_y_lookup,
+                start_pt,
+                end_pt,
+                w,
+            )
         duration = time.time() - start_t
 
         if not path:
-            print(f"Path not found (Rust Pathfinder returned empty list). Time: {duration:.4f}s")
+            mode = f"CFA* k={k}" if k >= 2 else "A*"
+            print(f"Path not found (Rust {mode} returned empty list). Time: {duration:.4f}s")
             return None
 
-        print(f"Path found! Length: {len(path)}. Time: {duration:.4f}s")
+        mode = f"CFA* k={k}" if k >= 2 else "A*"
+        print(f"Path found ({mode})! Length: {len(path)}. Time: {duration:.4f}s")
         return path
 
     def convert_path_to_gps(self, pixel_path: list) -> list:

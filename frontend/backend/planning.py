@@ -9,10 +9,31 @@ the FastAPI event loop.
 from __future__ import annotations
 
 import inspect
+import threading
 import time
 
 from . import bootstrap  # noqa: F401 - side effect: puts src/ on sys.path
 from .native_backend import DEFAULT_ENGINE, require_pathfinder_backend
+
+# Single-slot cache for the active Pathfinding instance so repeated plans on
+# the same DEM reuse lookup tables and DEMLoader's memoised coarse grids without
+# retaining multiple large DEMs in RAM.
+_PF_LOCK = threading.Lock()
+_PF_CACHE_KEY: tuple[str, str] | None = None
+_PF_CACHE_OBJ = None
+
+
+def _get_pathfinding(engine_key: str, dem_name: str, cls):
+    """Return a cached Pathfinding instance for (engine_key, dem_name)."""
+    global _PF_CACHE_KEY, _PF_CACHE_OBJ
+    key = (engine_key, dem_name)
+    with _PF_LOCK:
+        if _PF_CACHE_KEY == key and _PF_CACHE_OBJ is not None:
+            return _PF_CACHE_OBJ, True
+        obj = cls(dem_name)
+        _PF_CACHE_KEY = key
+        _PF_CACHE_OBJ = obj
+        return obj, False
 
 
 def _call_rust_find_path(
@@ -26,24 +47,25 @@ def _call_rust_find_path(
     """Invoke Rust `Pathfinding.find_path`, forwarding CFA* params if accepted.
 
     Returns ``(pixel_path, cfa_used)`` where ``cfa_used`` is True when
-    ``downsample_k`` or ``k`` was accepted by ``pf.find_path``.
+    ``downsample_k >= 2`` and the backend accepts ``downsample_k`` or ``k``.
     """
     sig = inspect.signature(pf.find_path)
     params = sig.parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     kwargs: dict = {}
-    cfa_used = False
+    supports_k = False
     if "downsample_k" in params or accepts_var_kw:
         kwargs["downsample_k"] = downsample_k
-        cfa_used = True
+        supports_k = True
     elif "k" in params:
         kwargs["k"] = downsample_k
-        cfa_used = True
+        supports_k = True
 
     if "heuristic_weight" in params or accepts_var_kw:
         kwargs["heuristic_weight"] = float(heuristic_weight)
 
+    cfa_used = supports_k and downsample_k >= 2
     return pf.find_path(start_rc, target_rc, **kwargs), cfa_used
 
 
@@ -57,8 +79,6 @@ def _build_trajectory_generator(gen_cls, pf):
     if len(positional) == 1:
         return gen_cls(pf.dem_loader)
 
-    # Updated Rust trajectory.py samples elevations directly from dem_loader.data
-    # and accepts engine_backend=None (or pf.engine if exposed).
     return gen_cls(getattr(pf, "engine", None), pf.dem_loader)
 
 
@@ -95,8 +115,8 @@ def _run_rust_plan(
     log: list[str] = []
     t0 = time.time()
 
-    pf = Pathfinding(dem_name)
-    log.append(f"[dem] {dem_name} loaded ({pf.rows:,}×{pf.cols:,} px)")
+    pf, cached = _get_pathfinding("rust", dem_name, Pathfinding)
+    log.append(f"[dem] {dem_name} {'cached' if cached else 'loaded'} ({pf.rows:,}×{pf.cols:,} px)")
 
     start_rc = tuple(int(v) for v in pf.dem_loader.lat_lon_to_pixel(start_gps[0], start_gps[1]))
     target_rc = tuple(int(v) for v in pf.dem_loader.lat_lon_to_pixel(target_gps[0], target_gps[1]))
@@ -114,16 +134,18 @@ def _run_rust_plan(
     tag = "[cfa*]" if cfa_used else "[rust]"
     algo = "CFA*" if cfa_used else "A*"
     if cfa_used:
-        coarse_r = max(1, pf.rows // downsample_k)
-        coarse_c = max(1, pf.cols // downsample_k)
+        coarse_r = -(-pf.rows // downsample_k)
+        coarse_c = -(-pf.cols // downsample_k)
         log.append(
-            f"{tag} Rust CFA* · k={downsample_k} (coarse ~{coarse_r:,}×{coarse_c:,}) "
+            f"{tag} Rust CFA* · k={downsample_k} (coarse {coarse_r:,}×{coarse_c:,}) "
             f"· w={heuristic_weight:.1f}"
         )
+    elif downsample_k == 1:
+        log.append(f"{tag} Rust A* · k=1 (full resolution) · w={heuristic_weight:.1f}")
     else:
         log.append(
             f"{tag} Rust A* · w={heuristic_weight:.1f} "
-            f"(CFA* k={downsample_k} not yet enabled in Rust — running full-res A*)"
+            f"(CFA* k={downsample_k} not enabled — running full-res A*)"
         )
     log.append(f"{tag} launch px {start_rc} → target px {target_rc}")
 
@@ -148,7 +170,7 @@ def _run_rust_plan(
         "start_gps": list(map(float, start_gps)),
         "target_gps": list(map(float, target_gps)),
         "heuristic_weight": heuristic_weight,
-        "downsample_k": downsample_k if cfa_used else None,
+        "downsample_k": downsample_k if cfa_used else (1 if downsample_k == 1 else None),
         "pixel_cells": len(pixel_path),
         "waypoints": len(points),
         "trajectory": points,
@@ -169,10 +191,10 @@ def _run_cpp_plan(
     log: list[str] = []
     t0 = time.time()
 
-    pf = Pathfinding(dem_name)
+    pf, cached = _get_pathfinding("cpp", dem_name, Pathfinding)
     if pf.engine is None:  # Defensive: direct binary import above should catch this.
         raise RuntimeError("C++ pathfinding engine failed to initialise.")
-    log.append(f"[dem] {dem_name} loaded ({pf.rows:,}×{pf.cols:,} px)")
+    log.append(f"[dem] {dem_name} {'cached' if cached else 'loaded'} ({pf.rows:,}×{pf.cols:,} px)")
 
     start_rc = tuple(int(v) for v in pf.dem_loader.lat_lon_to_pixel(start_gps[0], start_gps[1]))
     target_rc = tuple(int(v) for v in pf.dem_loader.lat_lon_to_pixel(target_gps[0], target_gps[1]))
