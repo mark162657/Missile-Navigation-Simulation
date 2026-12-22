@@ -298,7 +298,7 @@ export class Viewer3D {
       fovDeg: 50,
     };
 
-    // Smooth visual missile interpolation state (eliminates 10 Hz stepping!)
+    // Smooth visual missile interpolation state (constant-velocity between 10 Hz frames)
     this._vis = {
       ready: false,
       pos: [0, 0, 0],
@@ -307,6 +307,9 @@ export class Viewer3D {
       u: [0, 0, 1],
       t: 0,
     };
+    this._prevFrame = null;
+    this._lastFrameMs = performance.now();
+    this._frameIntervalMs = 100;
 
     this._lastNow = null;
     this._motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -533,6 +536,9 @@ export class Viewer3D {
   }
   resetPath() {
     this.frame = null;
+    this._prevFrame = null;
+    this._lastFrameMs = performance.now();
+    this._frameIntervalMs = 100;
     this.path = [];
     this.detach = null;
     this.boom = null;
@@ -557,15 +563,26 @@ export class Viewer3D {
   }
 
   pushFrame(frame) {
+    const nowMs = performance.now();
     const prev = this.frame;
+    if (prev) {
+      const dtArr = nowMs - this._lastFrameMs;
+      if (dtArr > 4 && dtArr < 500) {
+        this._frameIntervalMs = clamp(this._frameIntervalMs * 0.75 + dtArr * 0.25, 16, 350);
+      }
+    } else {
+      this._frameIntervalMs = 100;
+    }
+    this._prevFrame = prev;
     this.frame = frame;
+    this._lastFrameMs = nowMs;
     const entry = this._pathEntry(frame);
     this.path.push(entry);
 
     const st = this._vehicleState(frame);
     if (!this._vis.ready) {
       this._vis = { ready: true, pos: [...st.pos], f: [...st.f], r: [...st.r], u: [...st.u], t: frame.t };
-      this._sm.chaseYaw = Math.atan2(-st.f[1], -st.f[0]);
+      this._sm.chaseYaw = this._tailAzimuth(st.f, frame.att.yaw);
       this._sm.target = [...st.pos];
     }
 
@@ -604,6 +621,8 @@ export class Viewer3D {
     }
     if (frames.length) {
       const st = this._vehicleState(this.frame);
+      this._prevFrame = this.frame;
+      this._lastFrameMs = performance.now();
       // Snap visual state cleanly when scrubbing replay timeline
       this._vis = { ready: true, pos: [...st.pos], f: [...st.f], r: [...st.r], u: [...st.u], t: this.frame.t };
       if (this.follow) {
@@ -611,6 +630,7 @@ export class Viewer3D {
         this._sm.target = [...st.pos];
       }
     } else {
+      this._prevFrame = null;
       this._vis.ready = false;
     }
     this._dirty = true;
@@ -742,11 +762,20 @@ export class Viewer3D {
     return pos[2] >= minZ ? pos : [pos[0], pos[1], minZ];
   }
 
+  _tailAzimuth(f, yawDeg) {
+    if (Math.hypot(f[0], f[1]) > 0.25) {
+      return Math.atan2(-f[1], -f[0]);
+    }
+    const yaw = (yawDeg || 0) * DEG;
+    return Math.atan2(-Math.cos(yaw), -Math.sin(yaw));
+  }
+
   _attitudeBasis(frame) {
     const yaw = (frame.att.yaw || 0) * DEG, pitch = (frame.att.pitch || 0) * DEG, roll = (frame.att.roll || 0) * DEG;
     const f = norm([Math.cos(pitch) * Math.sin(yaw), Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch)]);
-    let r = norm(cross(f, [0, 0, 1]));
-    let u = cross(r, f);
+    // Derive horizontal right vector directly from yaw (gimbal-lock-free at pitch = ±90°)
+    let r = [Math.cos(yaw), -Math.sin(yaw), 0];
+    let u = norm(cross(r, f));
     if (roll) {
       const c = Math.cos(roll), s = Math.sin(roll);
       const r2 = add(scale(r, c), scale(u, s)), u2 = sub(scale(u, c), scale(r, s));
@@ -818,26 +847,29 @@ export class Viewer3D {
     const instant = this._motionQuery.matches;
     let moving = false;
 
-    // 1. Smooth visual missile interpolation between 10 Hz frames
+    // 1. Constant-velocity frame-to-frame interpolation between 10 Hz frames
     if (this.frame) {
-      const st = this._vehicleState(this.frame);
-      if (!this._vis.ready || instant) {
-        this._vis = { ready: true, pos: [...st.pos], f: [...st.f], r: [...st.r], u: [...st.u], t: this.frame.t };
+      const st1 = this._vehicleState(this.frame);
+      if (!this._prevFrame || instant) {
+        this._vis = { ready: true, pos: [...st1.pos], f: [...st1.f], r: [...st1.r], u: [...st1.u], t: this.frame.t };
       } else {
-        const posAlpha = 1 - Math.exp(-22 * dt);
-        const attAlpha = 1 - Math.exp(-16 * dt);
-        const dp = len(sub(st.pos, this._vis.pos));
+        const st0 = this._vehicleState(this._prevFrame);
+        const dp = len(sub(st1.pos, st0.pos));
         if (dp > 8000) {
-          // Teleport on large seek/jump
-          this._vis.pos = [...st.pos];
-          this._vis.f = [...st.f]; this._vis.r = [...st.r]; this._vis.u = [...st.u];
+          this._vis = { ready: true, pos: [...st1.pos], f: [...st1.f], r: [...st1.r], u: [...st1.u], t: this.frame.t };
         } else {
-          this._vis.pos = lerp3(this._vis.pos, st.pos, posAlpha);
-          this._vis.f = norm(lerp3(this._vis.f, st.f, attAlpha));
-          this._vis.u = norm(lerp3(this._vis.u, st.u, attAlpha));
-          this._vis.r = norm(cross(this._vis.f, this._vis.u));
-          this._vis.u = cross(this._vis.r, this._vis.f);
-          if (dp > 0.15) moving = true;
+          const alpha = clamp((now - this._lastFrameMs) / Math.max(16, this._frameIntervalMs), 0, 1);
+          const fI = norm(lerp3(st0.f, st1.f, alpha));
+          const rRaw = norm(lerp3(st0.r, st1.r, alpha));
+          const uI = norm(cross(rRaw, fI));
+          const rI = norm(cross(fI, uI));
+          this._vis.ready = true;
+          this._vis.pos = lerp3(st0.pos, st1.pos, alpha);
+          this._vis.f = fI;
+          this._vis.r = rI;
+          this._vis.u = uI;
+          this._vis.t = this.frame.t;
+          if (alpha < 1 && dp > 0.15) moving = true;
         }
       }
       if (this.follow) this.cam.target = this._vis.pos;
@@ -848,8 +880,8 @@ export class Viewer3D {
     const tgtAlpha = instant ? 1 : 1 - Math.exp(-16 * dt);
 
     if (this.cameraMode === "chase" && this._vis.ready) {
-      // Smoothly track behind the missile's horizontal flight vector (tail azimuth)
-      const tailAz = Math.atan2(-this._vis.f[1], -this._vis.f[0]);
+      // Smoothly track behind the missile's horizontal flight vector (vertical-safe tail azimuth)
+      const tailAz = this._tailAzimuth(this._vis.f, this.frame?.att?.yaw);
       const dYaw = wrapAng(tailAz - this._sm.chaseYaw);
       const yawAlpha = instant ? 1 : 1 - Math.exp(-4.2 * dt);
       if (Math.abs(dYaw) > 0.0005) { this._sm.chaseYaw = wrapAng(this._sm.chaseYaw + dYaw * yawAlpha); moving = true; }
@@ -868,7 +900,9 @@ export class Viewer3D {
 
     const dtgt = len(sub(this.cam.target, this._sm.target));
     if (dtgt > 0.08) {
-      this._sm.target = dtgt > 15000 ? [...this.cam.target] : lerp3(this._sm.target, this.cam.target, tgtAlpha);
+      this._sm.target = (dtgt > 15000 || (this.cameraMode === "chase" && dtgt < 120))
+        ? [...this.cam.target]
+        : lerp3(this._sm.target, this.cam.target, tgtAlpha);
       moving = true;
     }
 
@@ -1007,11 +1041,17 @@ export class Viewer3D {
     const view = this._basis(dt);
     const fovY = this._sm.fovDeg * DEG;
     const near = clamp(this._sm.dist * 0.004, 1.0, 250);
-    const far = 2.8e6;
+    const far = 4.0e6;
     const proj = m4persp(fovY, W / H, near, far);
     const vp = m4mul(proj, m4view(view.eye, view.forward, view.right, view.up));
     this._vp = vp; this._view = view; this._W = W; this._H = H;
-    const fogDensity = 1 / clamp(this._sm.dist * 30, 32000, 950000);
+    // Keep zoomed-out / high-altitude views 100% crisp and fog-free;
+    // only allow subtle far-horizon atmospheric depth at low grazing angles.
+    const zoomT = clamp((this._sm.dist - 4500) / 14000, 0, 1);
+    const zoomFade = 1 - zoomT * zoomT * (3 - 2 * zoomT);
+    const pitchT = clamp((this._sm.el - 0.16) / 0.28, 0, 1);
+    const pitchFade = 1 - pitchT * pitchT * (3 - 2 * pitchT);
+    const fogDensity = (zoomFade * pitchFade) / 360000;
     const now = this._effectTime();
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);

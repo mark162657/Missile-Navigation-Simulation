@@ -235,6 +235,9 @@ pub struct Viewer3D {
     vis_f: Vec3,
     vis_r: Vec3,
     vis_u: Vec3,
+    prev_frame: Option<TelemetryFrame>,
+    last_frame_at: Instant,
+    frame_interval_s: f32,
 
     // Effects
     detach: Option<BoosterDetach>,
@@ -310,6 +313,9 @@ impl Viewer3D {
             vis_f: Vec3::Y,
             vis_r: Vec3::X,
             vis_u: Vec3::Z,
+            prev_frame: None,
+            last_frame_at: now,
+            frame_interval_s: 0.10,
             detach: None,
             boom: None,
             smoke: Vec::new(),
@@ -402,7 +408,7 @@ impl Viewer3D {
         // Request crisp stitched Satellite imagery mosaic for the exact terrain bounds!
         let mosaic_id = (self.viewport_id << 32) ^ ver;
         self.active_mosaic_id = mosaic_id;
-        let max_tiles = if focus_bounds.is_some() { 7 } else { 6 };
+        let max_tiles = 8;
         tile_cache.request_mosaic(mosaic_id, BasemapProvider::Satellite, bounds, max_tiles);
     }
 
@@ -468,6 +474,9 @@ impl Viewer3D {
 
     pub fn reset_flight(&mut self) {
         self.current_frame = None;
+        self.prev_frame = None;
+        self.last_frame_at = Instant::now();
+        self.frame_interval_s = 0.10;
         self.path_nodes.clear();
         self.est_pts.clear();
         self.detach = None;
@@ -485,8 +494,19 @@ impl Viewer3D {
     }
 
     pub fn push_frame(&mut self, frame: &TelemetryFrame) {
+        let now = Instant::now();
         let prev = self.current_frame.clone();
+        if prev.is_some() {
+            let dt_arr = now.saturating_duration_since(self.last_frame_at).as_secs_f32();
+            if dt_arr > 0.004 && dt_arr < 0.5 {
+                self.frame_interval_s = (self.frame_interval_s * 0.75 + dt_arr * 0.25).clamp(0.016, 0.35);
+            }
+        } else {
+            self.frame_interval_s = 0.10;
+        }
+        self.prev_frame = prev.clone();
         self.current_frame = Some(frame.clone());
+        self.last_frame_at = now;
 
         let raw = self.world_unscaled(frame.truth.lat, frame.truth.lon, frame.truth.alt);
         self.path_nodes.push(PathNode {
@@ -503,7 +523,7 @@ impl Viewer3D {
             self.vis_f = f;
             self.vis_r = r;
             self.vis_u = u;
-            self.sm_chase_yaw = (-f.y).atan2(-f.x);
+            self.sm_chase_yaw = tail_azimuth(f, frame.att.yaw);
             self.sm_target = pos;
             self.target_pos = pos;
         }
@@ -565,6 +585,8 @@ impl Viewer3D {
 
         if let Some(last) = frames.last() {
             let (pos, fv, rv, uv) = self.vehicle_pose(last);
+            self.prev_frame = Some(last.clone());
+            self.last_frame_at = Instant::now();
             self.vis_ready = true;
             self.vis_pos = pos;
             self.vis_f = fv;
@@ -575,6 +597,7 @@ impl Viewer3D {
                 self.sm_target = pos;
             }
         } else {
+            self.prev_frame = None;
             self.vis_ready = false;
         }
     }
@@ -660,7 +683,7 @@ impl Viewer3D {
             if let Some(f) = self.current_frame.clone() {
                 let (pos, fv, _, _) = self.vehicle_pose(&f);
                 self.sm_target = pos;
-                self.sm_chase_yaw = (-fv.y).atan2(-fv.x);
+                self.sm_chase_yaw = tail_azimuth(fv, f.att.yaw);
                 self.sm_az = self.sm_chase_yaw + self.user_az;
                 self.sm_eye_lift = 0.0;
             }
@@ -674,10 +697,9 @@ impl Viewer3D {
         let pitch = (frame.att.pitch as f32).to_radians();
         let roll = (frame.att.roll as f32).to_radians();
         let f = Vec3::new(pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), pitch.sin()).normalize_or_zero();
-        let mut r = f.cross(Vec3::Z).normalize_or_zero();
-        if r.length_squared() < 1e-4 {
-            r = Vec3::X;
-        }
+        // Derive horizontal right vector directly from yaw so pitch crossing ±90°
+        // never triggers a 180°/360° gimbal-lock flip.
+        let mut r = Vec3::new(yaw.cos(), -yaw.sin(), 0.0);
         let mut u = r.cross(f).normalize_or_zero();
         if roll.abs() > 1e-4 {
             let (c, s) = (roll.cos(), roll.sin());
@@ -817,21 +839,45 @@ impl Viewer3D {
 
     fn step_camera(&mut self, dt: f32) -> (Vec3, Vec3, Vec3, Vec3) {
         if let Some(frame) = self.current_frame.clone() {
-            let (pos, f, r, u) = self.vehicle_pose(&frame);
-            if !self.vis_ready || (pos - self.vis_pos).length() > 8000.0 {
-                self.vis_ready = true;
-                self.vis_pos = pos;
-                self.vis_f = f;
-                self.vis_r = r;
-                self.vis_u = u;
+            let (pos1, f1, r1, u1) = self.vehicle_pose(&frame);
+            if let Some(prev) = self.prev_frame.clone() {
+                let (pos0, f0, r0, u0) = self.vehicle_pose(&prev);
+                if (pos1 - pos0).length() < 8000.0 {
+                    // Constant-velocity frame-to-frame interpolation eliminates the 10 Hz
+                    // surge-and-brake stutter between incoming telemetry packets.
+                    let alpha = (Instant::now()
+                        .saturating_duration_since(self.last_frame_at)
+                        .as_secs_f32()
+                        / self.frame_interval_s.max(0.016))
+                    .clamp(0.0, 1.0);
+                    let f_interp = f0.lerp(f1, alpha).normalize_or_zero();
+                    let r_raw = r0.lerp(r1, alpha).normalize_or_zero();
+                    let u_interp = r_raw.cross(f_interp).normalize_or_zero();
+                    let r_interp = f_interp.cross(u_interp).normalize_or_zero();
+                    self.vis_ready = true;
+                    self.vis_pos = pos0.lerp(pos1, alpha);
+                    if f_interp.length_squared() > 1e-4 && u_interp.length_squared() > 1e-4 {
+                        self.vis_f = f_interp;
+                        self.vis_r = r_interp;
+                        self.vis_u = u_interp;
+                    } else {
+                        self.vis_f = f1;
+                        self.vis_r = r1;
+                        self.vis_u = u1;
+                    }
+                } else {
+                    self.vis_ready = true;
+                    self.vis_pos = pos1;
+                    self.vis_f = f1;
+                    self.vis_r = r1;
+                    self.vis_u = u1;
+                }
             } else {
-                let pa = 1.0 - (-20.0 * dt).exp();
-                let aa = 1.0 - (-15.0 * dt).exp();
-                self.vis_pos = self.vis_pos.lerp(pos, pa);
-                self.vis_f = self.vis_f.lerp(f, aa).normalize_or_zero();
-                self.vis_u = self.vis_u.lerp(u, aa).normalize_or_zero();
-                self.vis_r = self.vis_f.cross(self.vis_u).normalize_or_zero();
-                self.vis_u = self.vis_r.cross(self.vis_f).normalize_or_zero();
+                self.vis_ready = true;
+                self.vis_pos = pos1;
+                self.vis_f = f1;
+                self.vis_r = r1;
+                self.vis_u = u1;
             }
             if matches!(self.camera_mode, CameraMode::Chase | CameraMode::Orbit | CameraMode::Seeker) {
                 self.target_pos = self.vis_pos;
@@ -841,7 +887,8 @@ impl Viewer3D {
         let cam_a = 1.0 - (-14.0 * dt).exp();
         let tgt_a = 1.0 - (-16.0 * dt).exp();
         if self.camera_mode == CameraMode::Chase && self.vis_ready {
-            let tail_az = (-self.vis_f.y).atan2(-self.vis_f.x);
+            let yaw_deg = self.current_frame.as_ref().map(|f| f.att.yaw).unwrap_or(0.0);
+            let tail_az = tail_azimuth(self.vis_f, yaw_deg);
             let d_yaw = wrap_ang(tail_az - self.sm_chase_yaw);
             self.sm_chase_yaw = wrap_ang(self.sm_chase_yaw + d_yaw * (1.0 - (-4.5 * dt).exp()));
             let want_az = wrap_ang(self.sm_chase_yaw + self.user_az);
@@ -851,7 +898,8 @@ impl Viewer3D {
         }
         self.sm_el += (self.el - self.sm_el) * cam_a;
         self.sm_dist += (self.dist - self.sm_dist) * cam_a;
-        if (self.target_pos - self.sm_target).length() > 25_000.0 {
+        let tgt_err = (self.target_pos - self.sm_target).length();
+        if tgt_err > 25_000.0 || (self.camera_mode == CameraMode::Chase && tgt_err < 120.0) {
             self.sm_target = self.target_pos;
         } else {
             self.sm_target = self.sm_target.lerp(self.target_pos, tgt_a);
@@ -985,8 +1033,8 @@ impl Viewer3D {
 
         let ppp = ui.ctx().pixels_per_point();
         let vp_px = [
-            ((rect.width() * ppp).round() as u32).clamp(2, 2560),
-            ((rect.height() * ppp).round() as u32).clamp(2, 1600),
+            ((rect.width() * ppp).round() as u32).clamp(2, 4096),
+            ((rect.height() * ppp).round() as u32).clamp(2, 2560),
         ];
         let packet = self.build_draw_packet(vp_px, eye, forward, right, up, vp, fov_y, aspect, elapsed);
 
@@ -1017,7 +1065,13 @@ impl Viewer3D {
         elapsed: f32,
     ) -> FramePacket {
         let (sun_dir, sun_col, zenith, horizon, sun_tint, sun_int, amb_boost) = self.lighting.params();
-        let fog_density = 1.0 / (self.sm_dist * 34.0).clamp(48_000.0, 1_100_000.0);
+        // Keep zoomed-out / high-altitude views 100% crisp and fog-free;
+        // only allow subtle far-horizon atmospheric depth at low grazing angles.
+        let zoom_t = ((self.sm_dist - 4_500.0) / 14_000.0).clamp(0.0, 1.0);
+        let zoom_fade = 1.0 - zoom_t * zoom_t * (3.0 - 2.0 * zoom_t);
+        let pitch_t = ((self.sm_el - 0.16) / 0.28).clamp(0.0, 1.0);
+        let pitch_fade = 1.0 - pitch_t * pitch_t * (3.0 - 2.0 * pitch_t);
+        let fog_density = (zoom_fade * pitch_fade) / 360_000.0;
 
         // Dynamic point light (boost flame or impact fireball)
         let mut light_pos_rad = [0.0f32; 4];
@@ -1816,8 +1870,8 @@ impl egui_wgpu::CallbackTrait for Render3dCallback {
 
         // Exact 1:1 HiDPI physical pixels for the 3D viewport pane
         let _ = screen_descriptor;
-        let render_w = self.packet.viewport_px[0].clamp(2, 2560);
-        let render_h = self.packet.viewport_px[1].clamp(2, 1600);
+        let render_w = self.packet.viewport_px[0].clamp(2, 4096);
+        let render_h = self.packet.viewport_px[1].clamp(2, 2560);
 
         // Prepare effect vertex buffer in one single concatenated upload
         let total_eff = self.packet.ribbons.len()
@@ -2026,6 +2080,15 @@ impl egui_wgpu::CallbackTrait for Render3dCallback {
 
 fn wrap_ang(a: f32) -> f32 {
     a.sin().atan2(a.cos())
+}
+
+fn tail_azimuth(f: Vec3, yaw_deg: f64) -> f32 {
+    if f.x.hypot(f.y) > 0.25 {
+        (-f.y).atan2(-f.x)
+    } else {
+        let yaw = (yaw_deg as f32).to_radians();
+        (-yaw.cos()).atan2(-yaw.sin())
+    }
 }
 
 fn mat4_basis(pos: Vec3, f: Vec3, r: Vec3, u: Vec3, s: Vec3) -> Mat4 {

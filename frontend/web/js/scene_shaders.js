@@ -120,10 +120,10 @@ void main() {
     base = mix(base, biome, 0.72);
     base *= mix(0.84, 1.14, fine * 0.55 + mid * 0.45);
 
-    // Subtle tactical elevation contour lines (softly visible at close-to-mid range)
+    // Subtle tactical elevation contour lines (stay crisp even when zoomed out)
     float contourStep = max(45.0, (uElevRange.y - uElevRange.x) / 28.0);
     float cPhase = abs(fract(vWorld.z / contourStep + 0.5) - 0.5);
-    float cLine = (1.0 - smoothstep(0.0, 0.032, cPhase)) * 0.11 * (1.0 - smoothstep(4000.0, 26000.0, distToEye));
+    float cLine = (1.0 - smoothstep(0.0, 0.032, cPhase)) * 0.11 * (1.0 - smoothstep(70000.0, 320000.0, distToEye));
     base *= (1.0 - cLine);
 
     roughness = mix(0.92, 0.72, snowMask);
@@ -173,14 +173,31 @@ void main() {
 
   color = mix(color, vCol * 2.4, uEmissive);
 
-  // Physical aerial perspective fog (warmer toward sun, cooler away from sun)
+  // Gentle grazing-angle horizon haze only at low altitude (zero fog when zoomed out)
   vec3 rayDir = -view;
   float sunAlign = max(dot(rayDir, uSun), 0.0);
-  vec3 fogTint = mix(uFogColor, vec3(0.95, 0.82, 0.64), pow(sunAlign, 5.0) * 0.42);
-  float heightFactor = exp(-max(0.0, vWorld.z - uElevRange.x) * 0.00018);
-  float fog = 1.0 - exp(-pow(distToEye * uFogDensity * (0.65 + 0.35 * heightFactor), 1.25));
-  if (uMaterial == 4) fog = clamp(fog * 1.25 + 0.22, 0.0, 1.0);
-  color = mix(color, fogTint, clamp(fog, 0.0, 1.0) * (1.0 - uEmissive));
+  vec3 fogTint = mix(uFogColor, vec3(0.95, 0.82, 0.64), pow(max(sunAlign, 1e-5), 5.0) * 0.35);
+  float fog = 0.0;
+  if (uMaterial == 4) {
+    float camH = max(abs(uCamPos.z - uElevRange.x), 8000.0);
+    fog = clamp(smoothstep(max(camH * 3.2, 220000.0), max(camH * 10.5, 1150000.0), distToEye), 0.0, 0.92);
+  } else if (uMaterial == 2) {
+    float heightFactor = exp(-max(0.0, vWorld.z - uElevRange.x) * 0.00018);
+    float g = 1.0 - clamp(view.z, 0.0, 1.0);
+    float graze = g * g;
+    float farD = max(0.0, distToEye - 16000.0);
+    float fogArg = farD * uFogDensity * (0.65 + 0.35 * heightFactor);
+    if (fogArg > 1e-5) {
+      fog = clamp((1.0 - exp(-pow(fogArg, 1.15))) * graze, 0.0, 0.32);
+    }
+  } else {
+    float farD = max(0.0, distToEye - 12000.0);
+    float fogArg = farD * uFogDensity * 0.45;
+    if (fogArg > 1e-5) {
+      fog = clamp(1.0 - exp(-pow(fogArg, 1.15)), 0.0, 0.22);
+    }
+  }
+  color = mix(color, fogTint, fog * (1.0 - uEmissive));
 
   frag = vec4(toneMap(color), uAlpha);
 }`;

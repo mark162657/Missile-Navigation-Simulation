@@ -246,7 +246,9 @@ impl Gpu3dResources {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 8,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let fallback_sat_bg = create_texture_bg(device, queue, &sat_bgl, &sat_sampler, 1, 1, &[0, 0, 0, 0]);
@@ -774,6 +776,33 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
     }
 }
 
+fn downsample_rgba_2x(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        let sy0 = (y * 2).min(h - 1);
+        let sy1 = (sy0 + 1).min(h - 1);
+        for x in 0..nw {
+            let sx0 = (x * 2).min(w - 1);
+            let sx1 = (sx0 + 1).min(w - 1);
+            let i00 = ((sy0 * w + sx0) * 4) as usize;
+            let i10 = ((sy0 * w + sx1) * 4) as usize;
+            let i01 = ((sy1 * w + sx0) * 4) as usize;
+            let i11 = ((sy1 * w + sx1) * 4) as usize;
+            let o = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                let sum = src[i00 + c] as u32
+                    + src[i10 + c] as u32
+                    + src[i01 + c] as u32
+                    + src[i11 + c] as u32;
+                dst[o + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (nw, nh, dst)
+}
+
 fn create_texture_bg(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -783,36 +812,62 @@ fn create_texture_bg(
     height: u32,
     rgba: &[u8],
 ) -> wgpu::BindGroup {
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let mip_levels = if w0 > 1 || h0 > 1 {
+        ((w0.max(h0) as f32).log2().floor() as u32) + 1
+    } else {
+        1
+    };
     let size = wgpu::Extent3d {
-        width: width.max(1),
-        height: height.max(1),
+        width: w0,
+        height: h0,
         depth_or_array_layers: 1,
     };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sat_drape_tex"),
         size,
-        mip_level_count: 1,
+        mip_level_count: mip_levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * size.width),
-            rows_per_image: Some(size.height),
-        },
-        size,
-    );
+
+    let mut cur_w = w0;
+    let mut cur_h = h0;
+    let mut owned: Vec<u8> = Vec::new();
+    for level in 0..mip_levels {
+        let data: &[u8] = if level == 0 { rgba } else { &owned };
+        let mip_size = wgpu::Extent3d {
+            width: cur_w,
+            height: cur_h,
+            depth_or_array_layers: 1,
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * cur_w),
+                rows_per_image: Some(cur_h),
+            },
+            mip_size,
+        );
+        if level + 1 < mip_levels {
+            let (nw, nh, next) = downsample_rgba_2x(data, cur_w, cur_h);
+            cur_w = nw;
+            cur_h = nh;
+            owned = next;
+        }
+    }
+
     let view = tex.create_view(&Default::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sat_bg"),

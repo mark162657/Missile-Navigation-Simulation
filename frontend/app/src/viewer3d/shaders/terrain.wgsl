@@ -132,7 +132,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Horizon apron beyond the DEM edge (maritime blue-gray for coastal tiles, warm desert/earth haze for inland plateaus)
+    // Horizon apron beyond the DEM edge (smoothly blends into far sky horizon without fogging the DEM)
     if (is_apron) {
         let m = fbm4(in.world.xy * 0.00018);
         let sea_apron = mix(vec3<f32>(0.08, 0.12, 0.16), vec3<f32>(0.13, 0.17, 0.19), m);
@@ -141,9 +141,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let base_apron = mix(sea_apron, land_apron, inland);
         let ray_dir = -view;
         let sun_align = max(dot(ray_dir, sun), 0.0);
-        let fog_tint = mix(u.fog_col_dens.rgb, vec3<f32>(0.96, 0.84, 0.66), pow(sun_align, 4.5) * 0.42);
-        let fog = clamp(1.0 - exp(-pow(dist_eye * u.fog_col_dens.w * 1.3, 1.15)) + 0.35, 0.0, 1.0);
-        let col = mix(base_apron, fog_tint, fog);
+        let fog_tint = mix(u.fog_col_dens.rgb, vec3<f32>(0.96, 0.84, 0.66), pow(sun_align, 4.5) * 0.35);
+        let cam_h = max(abs(u.cam_pos_exag.z - u.elev_params.x), 8000.0);
+        let edge_fade = smoothstep(max(cam_h * 3.2, 220000.0), max(cam_h * 10.5, 1150000.0), dist_eye);
+        let col = mix(base_apron, fog_tint, clamp(edge_fade, 0.0, 0.92));
         return vec4<f32>(pow(aces_tonemap(col), vec3<f32>(1.0 / 2.2)), 1.0);
     }
 
@@ -205,7 +206,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let step_m = max(25.0, u.elev_params.z);
         let phase = abs(fract(elev_m / step_m + 0.5) - 0.5);
         let major_phase = abs(fract(elev_m / (step_m * 5.0) + 0.5) - 0.5);
-        let fade = 1.0 - smoothstep(14000.0, 95000.0, dist_eye);
+        let fade = 1.0 - smoothstep(70000.0, 320000.0, dist_eye);
         let minor_line = (1.0 - smoothstep(0.0, 0.030, phase)) * fade;
         let major_line = (1.0 - smoothstep(0.0, 0.022, major_phase)) * fade;
         if (mode == 3) {
@@ -284,13 +285,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Physical aerial perspective haze (warmer toward sun, cooler away from sun)
-    let ray_dir = -view;
-    let sun_align = max(dot(ray_dir, sun), 0.0);
-    let fog_tint = mix(u.fog_col_dens.rgb, vec3<f32>(0.96, 0.84, 0.66), pow(sun_align, 5.0) * 0.38);
+    // Gentle grazing-angle horizon haze only at low altitude (zero fog when zoomed out)
+    let far_d = max(0.0, dist_eye - 16000.0);
     let h_decay = exp(-max(0.0, elev_m - z_land_min) * 0.00016);
-    let fog = 1.0 - exp(-pow(dist_eye * u.fog_col_dens.w * (0.62 + 0.38 * h_decay), 1.22));
-    color = mix(color, fog_tint, clamp(fog, 0.0, 0.94));
+    let fog_arg = far_d * u.fog_col_dens.w * (0.62 + 0.38 * h_decay);
+    if (fog_arg > 1e-5) {
+        let ray_dir = -view;
+        let sun_align = max(dot(ray_dir, sun), 0.0);
+        let fog_tint = mix(u.fog_col_dens.rgb, vec3<f32>(0.96, 0.84, 0.66), pow(sun_align, 5.0) * 0.35);
+        let g = 1.0 - clamp(view.z, 0.0, 1.0);
+        let graze = g * g;
+        let fog = (1.0 - exp(-pow(fog_arg, 1.15))) * graze;
+        color = mix(color, fog_tint, clamp(fog, 0.0, 0.32));
+    }
 
     let mapped = pow(aces_tonemap(color), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(mapped, 1.0);

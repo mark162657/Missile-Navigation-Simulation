@@ -21,7 +21,7 @@ export class Map2D {
     this.missile = null;       // {lat,lon,yaw,label,stage}
     this.pullup = null;        // [lat,lon] terminal-guidance engage point
     this.onClick = null;
-    this.layers = { planned: true, flown: true, markers: true, pullup: true };
+    this.layers = { planned: true, flown: true, markers: true, pullup: true, bounds: true };
     this.elevColor = true;
     this._dirty = true;
     this._autoFit = true;      // re-fit on resize until the user pans/zooms
@@ -60,7 +60,7 @@ export class Map2D {
     const aspect = rect.width / Math.max(1, rect.height);
     const latH = b.north - b.south;
     const lonW = (b.east - b.west) * Math.cos(cLat * DEG);
-    const spanLat = Math.max(latH, lonW / Math.max(aspect, 1e-6)) * 1.08;
+    const spanLat = Math.max(latH, lonW / Math.max(aspect, 1e-6)) * 1.16;
     this.view = { cLat, cLon, spanLat };
     this._fitBounds = b;
     this._autoFit = true;
@@ -141,7 +141,7 @@ export class Map2D {
     if (!this.view) { this._empty(ctx, W, H); return; }
     const d = { ...this._dims(), W, H };
 
-    // Hillshade, clipped to the DEM footprint.
+    // Hillshade, clipped to the DEM footprint + clear squared-out DEM coverage frame.
     if (this.shade && this.grid) {
       const b = this.grid.bounds;
       const [x0, y0] = this._project(b.north, b.west, d, W, H);
@@ -150,9 +150,9 @@ export class Map2D {
       ctx.globalAlpha = 1;
       ctx.drawImage(this.shade, x0, y0, x1 - x0, y1 - y0);
       ctx.globalAlpha = 1;
-      // footprint outline
-      ctx.strokeStyle = MAP_PAINT.edge; ctx.lineWidth = 1;
-      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      if (this.layers.bounds) {
+        this._drawDemBounds(ctx, W, H, x0, y0, x1, y1, this.grid.name || "DEM");
+      }
     }
 
     this._graticule(ctx, d, W, H);
@@ -164,6 +164,61 @@ export class Map2D {
     if (this.layers.markers && this.start) this._pin(ctx, P(this.start[0], this.start[1]), cssVar("--c-start"), "Launch");
     if (this.layers.markers && this.target) this._pin(ctx, P(this.target[0], this.target[1]), cssVar("--c-target"), "Target");
     if (this.missile) this._missile(ctx, P(this.missile.lat, this.missile.lon));
+  }
+
+  _drawDemBounds(ctx, W, H, x0, y0, x1, y1, name) {
+    const bw = x1 - x0, bh = y1 - y0;
+    ctx.save();
+    // 1. Gently dim outside the DEM box so its boundary pops when zoomed out
+    const ix0 = clamp(x0, 0, W), ix1 = clamp(x1, 0, W);
+    const iy0 = clamp(y0, 0, H), iy1 = clamp(y1, 0, H);
+    ctx.fillStyle = "rgba(8, 12, 18, 0.22)";
+    if (iy0 > 0) ctx.fillRect(0, 0, W, iy0);
+    if (iy1 < H) ctx.fillRect(0, iy1, W, H - iy1);
+    if (ix0 > 0 && iy1 > iy0) ctx.fillRect(0, iy0, ix0, iy1 - iy0);
+    if (ix1 < W && iy1 > iy0) ctx.fillRect(ix1, iy0, W - ix1, iy1 - iy0);
+
+    // 2. High-contrast dual-stroke perimeter (dark halo + vivid sky-cyan border)
+    ctx.strokeStyle = "rgba(8, 12, 18, 0.78)";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(x0, y0, bw, bh);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0, y0, bw, bh);
+
+    // 3. Tactical corner L-brackets
+    if (bw >= 28 && bh >= 28) {
+      const arm = Math.min(12, bw * 0.25, bh * 0.25);
+      ctx.strokeStyle = "#bae6fd";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0 + arm); ctx.lineTo(x0, y0); ctx.lineTo(x0 + arm, y0);
+      ctx.moveTo(x1 - arm, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + arm);
+      ctx.moveTo(x0, y1 - arm); ctx.lineTo(x0, y1); ctx.lineTo(x0 + arm, y1);
+      ctx.moveTo(x1 - arm, y1); ctx.lineTo(x1, y1); ctx.lineTo(x1, y1 - arm);
+      ctx.stroke();
+    }
+
+    // 4. Compact "DEM · <name>" pill anchored near the NW corner
+    if (x1 > -6 && x0 < W + 6 && y1 > -6 && y0 < H + 6) {
+      const text = `DEM · ${name}`;
+      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(text).width;
+      const pw = tw + 14, ph = 18;
+      const lx = clamp(x0 + 6, 10, Math.max(10, W - pw - 10));
+      const ly = y0 > 56 + ph ? y0 - ph - 4 : clamp(y0 + 6, 48, Math.max(48, H - ph - 26));
+      ctx.fillStyle = "rgba(10, 16, 26, 0.88)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.88)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, pw, ph, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#e0f2fe";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, lx + 7, ly + ph * 0.5 + 0.5);
+    }
+    ctx.restore();
   }
 
   _empty(ctx, W, H) {

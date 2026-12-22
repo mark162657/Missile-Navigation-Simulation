@@ -199,6 +199,7 @@ export class MapPanel {
     };
 
     this._layerMenuItems = {
+      bounds: layerToggle("DEM coverage range", true, (on) => { this.dem.setLayer("bounds", on); this._drawFootprint(); this._renderLegend(); }),
       elev: layerToggle("Elevation colour", true, (on) => this.dem.setElevColor(on)),
       planned: layerToggle("Planned route", true, (on) => { this.dem.setLayer("planned", on); this._syncLeafletVectors(); this._renderLegend(); }),
       flown: layerToggle("Flown path", true, (on) => { this.dem.setLayer("flown", on); this._syncLeafletVectors(); this._renderLegend(); }),
@@ -209,7 +210,7 @@ export class MapPanel {
       basemapGroup, this._labelsRow,
       el("div", { class: "map-menu__sep" }),
       el("div", { class: "map-menu__heading", text: "Overlays" }),
-      this._layerMenuItems.planned, this._layerMenuItems.flown, this._layerMenuItems.markers, this._layerMenuItems.pullup, this._layerMenuItems.elev,
+      this._layerMenuItems.bounds, this._layerMenuItems.planned, this._layerMenuItems.flown, this._layerMenuItems.markers, this._layerMenuItems.pullup, this._layerMenuItems.elev,
     );
     document.body.append(menu);
     this._menu = menu; this._menuBtn = btn;
@@ -245,7 +246,7 @@ export class MapPanel {
     if (L.pullup && this.data.pullup) items.push(leg("--c-terminal", "Pull-up", true));
     if (L.planned) items.push(leg("--c-planned", "Planned", true));
     if (L.flown) items.push(leg("--c-actual", "Flown"));
-    if (this.mode === "map") items.push(leg("--c-planned", "DEM area", true));
+    if (L.bounds) items.push(leg("--c-planned", "DEM range"));
     this.legendEl.replaceChildren(...items);
   }
 
@@ -306,16 +307,28 @@ export class MapPanel {
     if (!this.map) return;
     const pts = this.data.path.length ? this.data.path.map((p) => [p.lat, p.lon]) : (this.data.plan?.map((p) => [p[0], p[1]]));
     if (pts?.length) { const b = bounds(pts); this.map.fitBounds([[b.s, b.w], [b.n, b.e]], { padding: [30, 30] }); }
-    else if (this.data.grid) { const g = this.data.grid.bounds; this.map.fitBounds([[g.south, g.west], [g.north, g.east]]); }
+    else if (this.data.grid) { const g = this.data.grid.bounds; this.map.fitBounds([[g.south, g.west], [g.north, g.east]], { padding: [32, 32] }); }
   }
   _drawFootprint() {
-    if (!this.map || !this.data.grid) return;
+    if (!this.map) return;
+    if (this._layers.footprint) { this.map.removeLayer(this._layers.footprint); this._layers.footprint = null; }
+    if (!this.data.grid || !this.dem.layers.bounds) return;
     const g = this.data.grid.bounds, L = this.L;
-    this._layers.footprint && this.map.removeLayer(this._layers.footprint);
-    this._layers.footprint = L.rectangle([[g.south, g.west], [g.north, g.east]], {
-      color: cssVar("--c-planned") || "#4d8dff", weight: 1, fill: true, fillOpacity: 0.035, dashArray: "3 6",
-      interactive: false,
-    }).addTo(this.map);
+    const worldRing = [[85, -180], [85, 180], [-85, 180], [-85, -180]];
+    const demHole = [[g.south, g.west], [g.south, g.east], [g.north, g.east], [g.north, g.west]];
+    const name = String(this.data.grid.name || "DEM").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+    const badgeIcon = L.divIcon({
+      className: "",
+      iconSize: [0, 0],
+      iconAnchor: [-6, -6],
+      html: `<div style="display:inline-block;white-space:nowrap;padding:2px 7px;border-radius:4px;background:rgba(10,16,26,.88);border:1px solid rgba(56,189,248,.88);color:#e0f2fe;font:600 10px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,.35);">DEM &middot; ${name}</div>`,
+    });
+    this._layers.footprint = L.layerGroup([
+      L.polygon([worldRing, demHole], { fillColor: "#080c12", fillOpacity: 0.24, stroke: false, interactive: false }),
+      L.rectangle([[g.south, g.west], [g.north, g.east]], { color: "#080c12", weight: 4.5, opacity: 0.78, fill: false, interactive: false }),
+      L.rectangle([[g.south, g.west], [g.north, g.east]], { color: "#38bdf8", weight: 2.2, opacity: 0.96, fill: false, interactive: false }),
+      L.marker([g.north, g.west], { icon: badgeIcon, interactive: false, keyboard: false }),
+    ]).addTo(this.map);
   }
   _syncLeafletVectors() {
     if (!this.map) return;

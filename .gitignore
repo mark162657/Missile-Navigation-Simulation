@@ -52,4 +52,8 @@ tests/navigation
 # Experimental standalone macOS SwiftUI frontend
 frontend_macos/
 
+# Local pathfinding benchmark & comparison suite
+local_benchmark/
+
+
 

@@ -36,6 +36,7 @@ pub struct Map2DWidget {
     // Layer settings
     pub basemap: BasemapProvider,
     pub show_dem_overlay: bool,
+    pub show_dem_bounds: bool,
     pub dem_opacity: f32,
     pub dem_hypsometric: bool,
     pub dem_contours: bool,
@@ -63,6 +64,7 @@ impl Map2DWidget {
             initialized: false,
             basemap: BasemapProvider::Satellite,
             show_dem_overlay: true,
+            show_dem_bounds: true,
             dem_opacity: 0.35,
             dem_hypsometric: true,
             dem_contours: true,
@@ -90,8 +92,8 @@ impl Map2DWidget {
         self.center_my = (my0 + my1) * 0.5;
         let dx = (mx1 - mx0).max(1e-6);
         let dy = (my1 - my0).max(1e-6);
-        let z_x = ((w * 0.86) / (256.0 * dx)).log2();
-        let z_y = ((h * 0.86) / (256.0 * dy)).log2();
+        let z_x = ((w * 0.84) / (256.0 * dx)).log2();
+        let z_y = ((h * 0.84) / (256.0 * dy)).log2();
         self.zoom = z_x.min(z_y).clamp(2.0, 15.5);
         self.initialized = true;
     }
@@ -265,16 +267,13 @@ impl Map2DWidget {
                 self.draw_dem_overlay(ui.ctx(), &painter, rect, d, eff_opacity, p.dark);
             }
 
-            // DEM footprint boundary rectangle
-            let tl = self.project(d.meta.bounds.north, d.meta.bounds.west, rect);
-            let br = self.project(d.meta.bounds.south, d.meta.bounds.east, rect);
-            let foot = Rect::from_min_max(tl, br);
-            painter.rect_stroke(
-                foot,
-                0.0,
-                Stroke::new(1.2, p.planned.gamma_multiply(0.75)),
-                egui::StrokeKind::Inside,
-            );
+            // Clear squared-out DEM coverage boundary frame (always legible zoomed in or out)
+            if self.show_dem_bounds {
+                let tl = self.project(d.meta.bounds.north, d.meta.bounds.west, rect);
+                let br = self.project(d.meta.bounds.south, d.meta.bounds.east, rect);
+                let foot = Rect::from_min_max(tl, br);
+                draw_dem_bounds_frame(&painter, rect, foot, &d.meta.name);
+            }
         }
 
         // 3. Marginal lat/lon graticule ticks
@@ -691,7 +690,7 @@ impl Map2DWidget {
             let w = 236.0;
             let pop = Rect::from_min_size(
                 Pos2::new((rect.right() - w - 10.0).max(rect.left() + 10.0), rect.top() + 44.0),
-                Vec2::new(w, 260.0),
+                Vec2::new(w, 286.0),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(pop), |ui| {
                 egui::Frame::new()
@@ -719,6 +718,7 @@ impl Map2DWidget {
                                     }
                                 });
                         });
+                        ui.checkbox(&mut self.show_dem_bounds, "DEM coverage range");
                         ui.checkbox(&mut self.show_dem_overlay, "DEM hillshade overlay");
                         if self.show_dem_overlay && self.basemap != BasemapProvider::None {
                             ui.add(egui::Slider::new(&mut self.dem_opacity, 0.05..=1.0).text("Opacity"));
@@ -735,6 +735,68 @@ impl Map2DWidget {
             });
         }
     }
+}
+
+fn draw_dem_bounds_frame(painter: &egui::Painter, viewport: Rect, foot: Rect, dem_name: &str) {
+    // 1. Gently dim outside the DEM box so the valid coverage square pops immediately when zoomed out
+    let scrim = Color32::from_rgba_unmultiplied(8, 12, 18, 64);
+    let ix0 = foot.left().clamp(viewport.left(), viewport.right());
+    let ix1 = foot.right().clamp(viewport.left(), viewport.right());
+    let iy0 = foot.top().clamp(viewport.top(), viewport.bottom());
+    let iy1 = foot.bottom().clamp(viewport.top(), viewport.bottom());
+    if iy0 > viewport.top() {
+        painter.rect_filled(Rect::from_min_max(viewport.left_top(), Pos2::new(viewport.right(), iy0)), 0.0, scrim);
+    }
+    if iy1 < viewport.bottom() {
+        painter.rect_filled(Rect::from_min_max(Pos2::new(viewport.left(), iy1), viewport.right_bottom()), 0.0, scrim);
+    }
+    if ix0 > viewport.left() && iy1 > iy0 {
+        painter.rect_filled(Rect::from_min_max(Pos2::new(viewport.left(), iy0), Pos2::new(ix0, iy1)), 0.0, scrim);
+    }
+    if ix1 < viewport.right() && iy1 > iy0 {
+        painter.rect_filled(Rect::from_min_max(Pos2::new(ix1, iy0), Pos2::new(viewport.right(), iy1)), 0.0, scrim);
+    }
+
+    if !viewport.intersects(foot.expand(6.0)) {
+        return;
+    }
+
+    // 2. High-contrast dual-stroke perimeter (dark halo + vivid sky-cyan border)
+    let accent = Color32::from_rgb(56, 189, 248);
+    let corner_col = Color32::from_rgb(186, 230, 253);
+    painter.rect_stroke(foot, 0.0, Stroke::new(4.0, Color32::from_rgba_unmultiplied(8, 12, 18, 200)), egui::StrokeKind::Middle);
+    painter.rect_stroke(foot, 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Middle);
+
+    // 3. Crisp tactical L-brackets at all 4 corners when the box is large enough
+    if foot.width() >= 28.0 && foot.height() >= 28.0 {
+        let arm = 12.0_f32.min(foot.width() * 0.25).min(foot.height() * 0.25);
+        let st = Stroke::new(2.6, corner_col);
+        let corners = [
+            (foot.left_top(), Vec2::new(arm, 0.0), Vec2::new(0.0, arm)),
+            (foot.right_top(), Vec2::new(-arm, 0.0), Vec2::new(0.0, arm)),
+            (foot.left_bottom(), Vec2::new(arm, 0.0), Vec2::new(0.0, -arm)),
+            (foot.right_bottom(), Vec2::new(-arm, 0.0), Vec2::new(0.0, -arm)),
+        ];
+        for (c, dx, dy) in corners {
+            painter.line_segment([c, c + dx], st);
+            painter.line_segment([c, c + dy], st);
+        }
+    }
+
+    // 4. Compact "DEM · <name>" corner tag pill anchored at the NW edge
+    let tag = format!("DEM · {dem_name}");
+    let galley = painter.layout_no_wrap(tag, FontId::monospace(10.0), Color32::from_rgb(224, 242, 254));
+    let sz = galley.size() + Vec2::new(14.0, 5.0);
+    let lx = (foot.left() + 6.0).clamp(viewport.left() + 10.0, (viewport.right() - sz.x - 10.0).max(viewport.left() + 10.0));
+    let ly = if foot.top() > viewport.top() + 48.0 + sz.y {
+        foot.top() - sz.y - 4.0
+    } else {
+        (foot.top() + 6.0).clamp(viewport.top() + 46.0, (viewport.bottom() - sz.y - 28.0).max(viewport.top() + 46.0))
+    };
+    let pill = Rect::from_min_size(Pos2::new(lx, ly), sz);
+    painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgba_unmultiplied(10, 16, 26, 224));
+    painter.rect_stroke(pill, CornerRadius::same(4), Stroke::new(1.0, accent.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+    painter.galley(Pos2::new(pill.left() + 7.0, pill.top() + 2.5), galley, Color32::WHITE);
 }
 
 fn draw_dashed_polyline(painter: &egui::Painter, pts: &[Pos2], color: Color32, width: f32, dash: f32, gap: f32) {

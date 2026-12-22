@@ -11,7 +11,7 @@ class PathFollower:
             trajectory: TrajectoryGenerator,
             profile: MissileProfile,
             coordinate: CoordinateSystem,
-            lookahead_dist: float=300.0
+            lookahead_dist: float=1500.0
     ):
         """
         Initialising necessary data, including convert entire trajectory from lat/lon to ENU, and

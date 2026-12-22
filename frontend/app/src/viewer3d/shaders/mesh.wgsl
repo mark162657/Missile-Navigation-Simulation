@@ -105,8 +105,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let fog = 1.0 - exp(-pow(dist_eye * u.fog_col_dens.w * 0.5, 1.2));
-    color = mix(color, u.fog_col_dens.rgb, clamp(fog, 0.0, 0.85));
+    let far_d = max(0.0, dist_eye - 12000.0);
+    let fog_arg = far_d * u.fog_col_dens.w * 0.45;
+    if (fog_arg > 1e-5) {
+        let fog = 1.0 - exp(-pow(fog_arg, 1.15));
+        color = mix(color, u.fog_col_dens.rgb, clamp(fog, 0.0, 0.22));
+    }
 
     let mapped = pow(aces_tonemap(color), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(mapped, alpha);
