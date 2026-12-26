@@ -54,17 +54,12 @@ class TerminalGuidanceSpecs:
     kp: float = 0.5
     ki: float = 0.05
     kd: float = 0.01
-    alpha_limit: float = math.radians(12.0)
-    horizontal_nav_ratio: float=2.0
+
     impact_angle_deg: float
     approach_azimuth_rad: float
     terminal_dist_size_factor: float = 3.0
-    t_go_min: float = 0.30
-    
-
-    
-    
-
+    t_go_min: float = 0.30,
+    horizontal_nav_ratio: float=2.0
 
 class TerminalGuidance:
     def __init__(
@@ -72,10 +67,6 @@ class TerminalGuidance:
             specs: TerminalGuidanceSpecs,
             profile: MissileProfile,
             target: TargetGeometry,
-            impact_angle_deg: float,
-            approach_azimuth_rad: float,
-            terminal_dist_size_factor: float = 3.0,
-            t_go_min: float=0.30,
             horizontal_nav_ratio:float=2.0
     ):
         self.profile = profile
@@ -86,17 +77,17 @@ class TerminalGuidance:
         )
 
         # clamping impact angle in range of min to max
-        sign = -1.0 if impact_angle_deg <= 0 else 1.0
-        mag = min(_MAX_IMPACT_ANGLE_DEG, max(_MIN_IMPACT_ANGLE_DEG, abs(impact_angle_deg)))
+        sign = -1.0 if specs.impact_angle_deg <= 0 else 1.0
+        mag = min(_MAX_IMPACT_ANGLE_DEG, max(_MIN_IMPACT_ANGLE_DEG, abs(specs.impact_angle_deg)))
         self.theta_mf = math.radians(sign * mag)
-        self.r_size_factor = terminal_dist_size_factor
+        self.r_size_factor = specs.terminal_dist_size_factor
         self.init_range = self.terminal_init_range()
-        self.t_go_min = t_go_min
-        self.approach_az_rad = approach_azimuth_rad
+        self.t_go_min = specs.t_go_min
+        self.approach_az_rad = specs.approach_azimuth_rad
         """
         in the case of λh > 2 the required turn-ing acceleration of the vehicle is approaching zero near the final point
         """
-        self.h_nav_ratio = horizontal_nav_ratio
+        self.h_nav_ratio = specs.horizontal_nav_ratio
         self.accel_max = self.profile.get_max_lateral_acceleration()
 
     def terminal_init_range(self) -> float:

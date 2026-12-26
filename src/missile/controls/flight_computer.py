@@ -6,7 +6,7 @@ from missile.controls.autopilot import AutoPilot
 from missile.state import MissileState, FlightStage
 from missile.profile import MissileProfile
 from missile.guidance.path_follower import PathFollower
-from missile.guidance.terminal_guidance import TerminalGuidance
+from missile.guidance.terminal_guidance import TerminalGuidance, TerminalGuidanceSpecs
 from terrain.coordinates import CoordinateSystem
 
 class FlightComputer:
@@ -28,7 +28,16 @@ class FlightComputer:
             lookahead_dist: float=300.0
     ):
         self.path_follower = PathFollower(trajectory, profile, coordinate, lookahead_dist=lookahead_dist)
-        self.terminal = TerminalGuidance(profile, target, impact_angle_deg, approach_azimuth_rad)
+        # self.terminal = TerminalGuidance(profile, target, impact_angle_deg, approach_azimuth_rad)
+        
+        self.terminal = TerminalGuidance(
+            specs=TerminalGuidanceSpecs(
+            impact_angle_deg=impact_angle_deg,
+            approach_azimuth_rad=approach_azimuth_rad,
+            ),
+            profile=profile,
+            target=target,
+        )
         self.autopilot = AutoPilot(profile)
         self.terminal_latched = False
 
