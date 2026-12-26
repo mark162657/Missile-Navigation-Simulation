@@ -73,7 +73,7 @@ class FlightComputer:
 
     def _step_terminal(self, state: MissileState, dt: float) -> ControlInput:
         """Updating the terminal guidance and then returning the control input"""
-        cmd = self.terminal.update(state)
+        cmd = self.terminal.update(state, dt)
         throttle = self._speed_throttle(state, cmd.target_spd, dt)
         return ControlInput(throttle=throttle, accel_turn=cmd.accel_turn, accel_climb=cmd.accel_climb)
 
@@ -97,3 +97,4 @@ class FlightComputer:
     def _reset(self) -> None:
         """Reset the autopilot during transition of guidance stage"""
         self.autopilot.reset()
+        self.terminal.reset()

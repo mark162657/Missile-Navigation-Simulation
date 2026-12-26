@@ -49,17 +49,22 @@ class TerminalCommand:
 @dataclass
 class TerminalGuidanceSpecs:
     """
-    TODO
+    
     """
     kp: float = 0.5
-    ki: float = 0.05
-    kd: float = 0.01
+    ki: float = 5.0
+    kd: float = 0.3
 
     impact_angle_deg: float
     approach_azimuth_rad: float
     terminal_dist_size_factor: float = 3.0
     t_go_min: float = 0.30,
-    horizontal_nav_ratio: float=2.0
+    horizontal_nav_ratio: float = 2.0
+    kp_turn: float = 0.0
+    ki_turn: float = 5.0
+    kd_turn: float = 0.0
+    trim_limit_frac: float = 0.25
+
 
 class TerminalGuidance:
     def __init__(
@@ -69,11 +74,22 @@ class TerminalGuidance:
             target: TargetGeometry,
             horizontal_nav_ratio:float=2.0
     ):
+        self.specs = specs
         self.profile = profile
         self.target = target
 
+        self.accel_max = self.profile.get_max_lateral_acceleration()
+        trim_lim = self.accel_max * specs.trim_limit_frac
+
         self.pitch_pid = PIDController(
 
+        )
+        self.turn_pid = PIDController(
+            kp=specs.kp_turn,
+            ki=specs.ki_turn,
+            kd=specs.kd_turn,
+            out_max=trim_lim,
+            out_min=-trim_lim,
         )
 
         # clamping impact angle in range of min to max
@@ -88,7 +104,10 @@ class TerminalGuidance:
         in the case of λh > 2 the required turn-ing acceleration of the vehicle is approaching zero near the final point
         """
         self.h_nav_ratio = specs.horizontal_nav_ratio
-        self.accel_max = self.profile.get_max_lateral_acceleration()
+
+    def reset(self) -> None:
+        self.pitch_pid.reset()
+        self.turn_pid.reset()
 
     def terminal_init_range(self) -> float:
         """
@@ -108,7 +127,7 @@ class TerminalGuidance:
         """
         return self.target.direct_3d_distance(state) <= self.init_range
 
-    def update(self, state: MissileState):
+    def update(self, state: MissileState, dt: float):
         los = self._los_angle(state)
         theta_m = state.get_flight_path_angle()
         speed = max(state.get_ground_speed(), 1e-3)
@@ -129,7 +148,7 @@ class TerminalGuidance:
         )
 
         # horizontal acceleration command
-        accel_turn = self.proportional_navigation(state)
+        accel_turn = self.proportional_navigation(state, dt)
 
         return TerminalCommand(
             accel_turn=accel_turn,
@@ -196,7 +215,7 @@ class TerminalGuidance:
 
     # -- Horizontal Guidance ---
 
-    def proportional_navigation(self, state: MissileState):
+    def proportional_navigation(self, state: MissileState, dt: float) -> float:
         """
 
         """
@@ -220,10 +239,12 @@ class TerminalGuidance:
         # substitute eq 1b to 2
         hdg_rate = nav_ratio * los_rate
 
-        # acceleration = rate * speed
-        a_turn = hdg_rate * v_h
 
-        return float(np.clip(a_turn, -self.accel_max, self.accel_max))
+        # PN feedforward + PID trim on heading error
+        a_pn = hdg_rate * v_h
+        a_trim = self.turn_pid.update(hdg_error, ground_track, dt)
+        
+        return float(np.clip(a_pn + a_trim, -self.accel_max, self.accel_max))
 
 
     def _navigation_ratio(self, heading: float, los: float) -> float:
