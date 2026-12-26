@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from missile.controls.pid_controller import PIDController
 from missile.guidance.target_geometry import TargetGeometry
 from missile.state import MissileState
 from missile.profile import MissileProfile
@@ -59,7 +60,9 @@ class TerminalGuidance:
     ):
         self.profile = profile
         self.target = target
-        
+
+
+
         # clamping impact angle in range of min to max
         sign = -1.0 if impact_angle_deg <= 0 else 1.0
         mag = min(_MAX_IMPACT_ANGLE_DEG, max(_MIN_IMPACT_ANGLE_DEG, abs(impact_angle_deg)))
@@ -159,7 +162,7 @@ class TerminalGuidance:
         # max t_go is limited by t_go_min, preventing acceleration command to go crazy
         return max(r/v_mean, self.t_go_min)
 
-
+    # -- Vertical Guidance --
     def _accel_climb(self, v_inst: float, t_go: float, los: float, theta_m: float):
         """
         The main formula for acceleration command for terminal guidance.
@@ -175,12 +178,7 @@ class TerminalGuidance:
         a_n = (v_inst / t_go) * (-6 * theta + 4 * theta_m + 2 * self.theta_mf)
         a_n = float(np.clip(a_n, -self.accel_max, self.accel_max))
 
-        # Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
-        # a_n is the guidance normal accel; per the paper EOM V*gamma_m_dot = -a_n,
-        # a positive a_n pitches the velocity DOWN. The plant applies accel_climb
-        # along lift_hat (perp to V, +up) and adds full gravity separately, so the
-        # delivered path-bending accel is accel_climb - g*cos(theta_m). Setting that
-        # equal to the guidance target -a_n gives the gravity-hold conversion:
+   
         return -a_n + _G * math.cos(theta_m)
 
     # -- Horizontal Guidance ---

@@ -1,9 +1,7 @@
 // MapPanel — a map widget with two modes and shared overlays.
 //
-//   DEM  : the self-contained canvas hillshade (Map2D) with layer toggles
-//          (planned / flown / markers) and an elevation-colour switch.
-//   Map  : an external slippy map (Leaflet, no-label tiles) that draws the DEM
-//          footprint rectangle from its GPS corners plus the same overlays.
+//   DEM       : self-contained offline canvas hillshade (Map2D) with overlays.
+//   Satellite : Leaflet World Imagery basemap with the same DEM footprint and overlays.
 //
 // Screens talk to one object; MapPanel forwards data to whichever renderer is
 // active and keeps the other in sync. Leaflet is lazy-loaded on first switch so
@@ -29,45 +27,21 @@ function loadLeaflet() {
   return _leafletPromise;
 }
 
-// Detailed slippy basemaps (labels off by default; toggle a reference-label
-// overlay on top). Satellite imagery is the default because it carries the most
-// real-world terrain detail for a strike-planning map.
-const BASEMAPS = {
-  satellite: {
-    label: "Satellite",
-    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    opts: { maxZoom: 19, maxNativeZoom: 18, attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics" },
-  },
-  topo: {
-    label: "Topographic",
-    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
-    opts: { maxZoom: 19, maxNativeZoom: 19, attribution: "&copy; Esri, USGS, NOAA" },
-  },
-  terrain: {
-    label: "Terrain",
-    url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-    opts: { subdomains: "abc", maxZoom: 17, attribution: "&copy; OpenTopoMap (CC-BY-SA), SRTM" },
-  },
-  dark: {
-    label: "Dark",
-    url: "https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png",
-    opts: { subdomains: "abcd", maxZoom: 19, attribution: "&copy; OpenStreetMap &copy; CARTO" },
-  },
+const SATELLITE_TILES = {
+  url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  opts: { maxZoom: 19, maxNativeZoom: 18, attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics" },
 };
-const LABELS_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
 
 export class MapPanel {
   constructor(host, { onClick = null, legend = "mission", extraControls = [] } = {}) {
     this.onClick = onClick;
     this.mode = "dem";
-    this.basemap = "satellite";
-    this.showLabels = false;
     this.data = { grid: null, plan: null, path: [], start: null, target: null, missile: null, pullup: null };
 
     // DOM
     this.canvas = el("canvas");
     // `isolation:isolate` keeps Leaflet's internal z-indexed panes from painting
-    // over our sibling controls / HUD / legend (which otherwise vanish in Map mode).
+    // over our sibling controls / HUD / legend (which otherwise vanish in Satellite mode).
     this.leafletEl = el("div", { style: { position: "absolute", inset: "0", display: "none", background: "var(--instr-bg)", isolation: "isolate" } });
     this.infoHud = el("div", { class: "instr__hud instr__hud--tl mono" });
     this.coordHud = el("div", { class: "instr__hud instr__hud--br mono" });
@@ -78,8 +52,8 @@ export class MapPanel {
     ]);
 
     this.modeSeg = el("div", { class: "seg", style: { padding: "2px" } }, [
-      segBtn("DEM relief", true, () => this.setMode("dem")),
-      segBtn("Basemap", false, () => this.setMode("map")),
+      segBtn("DEM", true, () => this.setMode("dem")),
+      segBtn("Satellite", false, () => this.setMode("map")),
     ]);
     this.controls = el("div", { class: "instr__controls" }, [
       this.modeSeg,
@@ -112,7 +86,6 @@ export class MapPanel {
     if (mode === this.mode) return;
     this.mode = mode;
     Array.from(this.modeSeg.children).forEach((b, i) => b.setAttribute("aria-selected", String((mode === "dem") === (i === 0))));
-    this._syncMenuMode();
     if (mode === "map") {
       this.canvas.style.display = "none"; this.leafletEl.style.display = "block";
       try { await this._ensureLeaflet(); this._syncLeaflet(); }
@@ -179,71 +152,33 @@ export class MapPanel {
 
   // --- layers ---------------------------------------------------------------
   _layersBtn() {
-    const btn = iconBtn("layers", "Layers & basemap", (e) => { e.stopPropagation(); this._toggleMenu(); });
-    const menu = el("div", { class: "map-menu", style: { display: "none" } });
-
-    // Basemap picker (Map mode only) — radio group across the detailed providers.
-    this._basemapRows = {};
-    const basemapGroup = el("div", { class: "map-menu__group" }, [
-      el("div", { class: "map-menu__heading", text: "Basemap" }),
-      ...Object.entries(BASEMAPS).map(([key, b]) => {
-        const row = radioRow(b.label, key === this.basemap, () => this.setBasemap(key));
-        this._basemapRows[key] = row;
-        return row;
-      }),
+    const btn = iconBtn("layers", "Map overlays", (e) => { e.stopPropagation(); this._toggleMenu(); });
+    const menu = el("div", { class: "map-menu", style: { display: "none" } }, [
+      layerToggle("Planned route", true, (on) => { this.dem.setLayer("planned", on); this._syncLeafletVectors(); this._renderLegend(); }),
+      layerToggle("Flown path", true, (on) => { this.dem.setLayer("flown", on); this._syncLeafletVectors(); this._renderLegend(); }),
+      layerToggle("DEM bounds", true, (on) => { this.dem.setLayer("bounds", on); this._drawFootprint(); this._renderLegend(); }),
     ]);
-    this._labelsRow = layerToggle("Place labels", false, (on) => this.setLabels(on));
-    this._basemapGroup = basemapGroup;
-    this._syncBasemapUI = () => {
-      Object.entries(this._basemapRows).forEach(([k, r]) => r.classList.toggle("is-on", k === this.basemap));
-    };
-
-    this._layerMenuItems = {
-      bounds: layerToggle("DEM coverage range", true, (on) => { this.dem.setLayer("bounds", on); this._drawFootprint(); this._renderLegend(); }),
-      elev: layerToggle("Elevation colour", true, (on) => this.dem.setElevColor(on)),
-      planned: layerToggle("Planned route", true, (on) => { this.dem.setLayer("planned", on); this._syncLeafletVectors(); this._renderLegend(); }),
-      flown: layerToggle("Flown path", true, (on) => { this.dem.setLayer("flown", on); this._syncLeafletVectors(); this._renderLegend(); }),
-      markers: layerToggle("Markers", true, (on) => { this.dem.setLayer("markers", on); this._syncLeafletMarkers(); this._renderLegend(); }),
-      pullup: layerToggle("Terminal pull-up", true, (on) => { this.dem.setLayer("pullup", on); this._syncLeafletPullup(); this._renderLegend(); }),
-    };
-    menu.append(
-      basemapGroup, this._labelsRow,
-      el("div", { class: "map-menu__sep" }),
-      el("div", { class: "map-menu__heading", text: "Overlays" }),
-      this._layerMenuItems.bounds, this._layerMenuItems.planned, this._layerMenuItems.flown, this._layerMenuItems.markers, this._layerMenuItems.pullup, this._layerMenuItems.elev,
-    );
     document.body.append(menu);
     this._menu = menu; this._menuBtn = btn;
-    document.addEventListener("click", () => (menu.style.display = "none"));
+    this._onDocClick = () => (menu.style.display = "none");
+    document.addEventListener("click", this._onDocClick);
     return btn;
-  }
-  // DEM mode: only elevation-colour + overlays apply. Map mode: basemap picker +
-  // place-labels apply, DEM elevation colour does not.
-  _syncMenuMode() {
-    if (!this._basemapGroup) return;
-    const map = this.mode === "map";
-    this._basemapGroup.style.display = map ? "" : "none";
-    this._labelsRow.style.display = map ? "" : "none";
-    this._layerMenuItems.elev.style.display = map ? "none" : "";
-    this._syncBasemapUI?.();
   }
   _toggleMenu() {
     const m = this._menu, open = m.style.display === "flex";
     if (open) { m.style.display = "none"; return; }
-    this._syncMenuMode();
     const r = this._menuBtn.getBoundingClientRect();
     Object.assign(m.style, {
       display: "flex", flexDirection: "column", gap: "1px", position: "fixed",
-      top: `${r.bottom + 6}px`, left: `${Math.min(r.left, innerWidth - 210)}px`, zIndex: "var(--z-popover)",
-      background: "var(--surface-2)", border: "1px solid var(--line-2)", borderRadius: "var(--r-sm)", padding: "6px", minWidth: "200px", boxShadow: "var(--shadow-float)",
+      top: `${r.bottom + 6}px`, left: `${Math.min(r.left, innerWidth - 180)}px`, zIndex: "var(--z-popover)",
+      background: "var(--surface-2)", border: "1px solid var(--line-2)", borderRadius: "var(--r-sm)", padding: "6px", minWidth: "164px", boxShadow: "var(--shadow-float)",
     });
   }
 
   _renderLegend() {
-    const items = [];
+    const items = [leg("--c-start", "Launch"), leg("--c-target", "Target")];
     const L = this.dem.layers;
-    if (L.markers) { items.push(leg("--c-start", "Launch"), leg("--c-target", "Target")); }
-    if (L.pullup && this.data.pullup) items.push(leg("--c-terminal", "Pull-up", true));
+    if (this.data.pullup) items.push(leg("--c-terminal", "Pull-up", true));
     if (L.planned) items.push(leg("--c-planned", "Planned", true));
     if (L.flown) items.push(leg("--c-actual", "Flown"));
     if (L.bounds) items.push(leg("--c-planned", "DEM range"));
@@ -274,29 +209,10 @@ export class MapPanel {
   _setTiles() {
     if (!this.map) return;
     const L = this.L;
-    const base = BASEMAPS[this.basemap] || BASEMAPS.satellite;
     if (this._tileLayer) this.map.removeLayer(this._tileLayer);
-    this._tileLayer = L.tileLayer(base.url, base.opts).addTo(this.map);
+    this._tileLayer = L.tileLayer(SATELLITE_TILES.url, SATELLITE_TILES.opts).addTo(this.map);
     this._tileLayer.bringToBack?.();
-    this._setLabels();
   }
-  _setLabels() {
-    if (!this.map) return;
-    const L = this.L;
-    if (this._labelLayer) { this.map.removeLayer(this._labelLayer); this._labelLayer = null; }
-    // Satellite/terrain carry no place names; overlay a transparent reference-label
-    // layer when the operator wants them (kept above imagery, below vectors).
-    if (this.showLabels && (this.basemap === "satellite" || this.basemap === "terrain")) {
-      this._labelLayer = L.tileLayer(LABELS_URL, { maxZoom: 19, opacity: 0.9, pane: "overlayPane" }).addTo(this.map);
-    }
-  }
-  setBasemap(name) {
-    if (!BASEMAPS[name] || name === this.basemap) return;
-    this.basemap = name;
-    this._setTiles();
-    this._syncBasemapUI?.();
-  }
-  setLabels(on) { this.showLabels = on; this._setLabels(); }
   _syncLeaflet() {
     this._drawFootprint(); this._syncLeafletVectors(); this._syncLeafletMarkers(); this._syncLeafletPullup(); this._syncLeafletMissile();
     // Recompute the container size FIRST (it was display:none until now), then fit
@@ -375,7 +291,14 @@ export class MapPanel {
     l.missile = L.marker([m.lat, m.lon], { icon }).addTo(this.map);
   }
 
-  destroy() { this._ro?.disconnect(); this._menu?.remove(); if (this._onTheme) window.removeEventListener("themechange", this._onTheme); this.dem.destroy(); this.map?.remove(); }
+  destroy() {
+    this._ro?.disconnect();
+    this._menu?.remove();
+    if (this._onDocClick) document.removeEventListener("click", this._onDocClick);
+    if (this._onTheme) window.removeEventListener("themechange", this._onTheme);
+    this.dem.destroy();
+    this.map?.remove();
+  }
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -403,14 +326,5 @@ function layerToggle(label, on, cb) {
   const cb_ = el("input", { type: "checkbox", checked: on ? "checked" : null });
   cb_.checked = on;
   cb_.addEventListener("change", (e) => { e.stopPropagation(); cb(cb_.checked); });
-  const row = el("label", { class: "map-menu__row", onClick: (e) => e.stopPropagation() }, [cb_, el("span", { text: label })]);
-  return row;
-}
-function radioRow(label, on, cb) {
-  const row = el("button", { class: `map-menu__row map-menu__radio ${on ? "is-on" : ""}` }, [
-    el("span", { class: "map-menu__tick mi", text: "check" }),
-    el("span", { text: label }),
-  ]);
-  row.addEventListener("click", (e) => { e.stopPropagation(); cb(); });
-  return row;
+  return el("label", { class: "map-menu__row", onClick: (e) => e.stopPropagation() }, [cb_, el("span", { text: label })]);
 }

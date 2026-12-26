@@ -10,29 +10,13 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BasemapProvider {
     Satellite,
-    Topo,
-    Terrain,
-    Dark,
     None,
 }
 
 impl BasemapProvider {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Satellite => "Satellite",
-            Self::Topo => "Topographic",
-            Self::Terrain => "OpenTopo",
-            Self::Dark => "Dark",
-            Self::None => "DEM Only (Offline)",
-        }
-    }
-
     pub fn slug(self) -> &'static str {
         match self {
             Self::Satellite => "esri_sat",
-            Self::Topo => "esri_topo",
-            Self::Terrain => "opentopo",
-            Self::Dark => "carto_dark",
             Self::None => "none",
         }
     }
@@ -40,9 +24,6 @@ impl BasemapProvider {
     pub fn max_zoom(self) -> u8 {
         match self {
             Self::Satellite => 17,
-            Self::Topo => 17,
-            Self::Terrain => 16,
-            Self::Dark => 17,
             Self::None => 0,
         }
     }
@@ -52,19 +33,6 @@ impl BasemapProvider {
             Self::Satellite => Some(format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
             )),
-            Self::Topo => Some(format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}"
-            )),
-            Self::Terrain => {
-                let sub = ["a", "b", "c"][((x + y) % 3) as usize];
-                Some(format!("https://{sub}.tile.opentopomap.org/{z}/{x}/{y}.png"))
-            }
-            Self::Dark => {
-                let sub = ["a", "b", "c", "d"][((x + y) % 4) as usize];
-                Some(format!(
-                    "https://{sub}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}.png"
-                ))
-            }
             Self::None => None,
         }
     }

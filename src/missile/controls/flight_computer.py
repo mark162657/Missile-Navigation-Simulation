@@ -15,8 +15,8 @@ class FlightComputer:
     including all controllers and the autopilot.
     The class combined every action, incremented by steps, and set up separate controllers and guidance
     methods for each stage besides the boost, including cruise and terminal.
-
     """
+    
     def __init__(
             self,
             trajectory: npt.NDArray,
@@ -88,6 +88,3 @@ class FlightComputer:
     def _reset(self) -> None:
         """Reset the autopilot during transition of guidance stage"""
         self.autopilot.reset()
-
-
-

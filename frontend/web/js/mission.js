@@ -19,10 +19,9 @@ import { terminalPullupGps } from "./guidance.js";
 
 const SPEEDS = [1, 2, 5, 10];
 const CAM_MODES = [
-  { id: "chase", label: "Chase" },
-  { id: "orbit", label: "Orbit" },
-  { id: "seeker", label: "Seeker" },
-  { id: "overview", label: "Overview" },
+  { id: "chase", label: "Chase", title: "Follow missile (drag to orbit, click again to recenter)" },
+  { id: "seeker", label: "Seeker", title: "First-person nose seeker HUD" },
+  { id: "overview", label: "Overview", title: "Frame full mission route" },
 ];
 
 export class MissionScreen {
@@ -104,7 +103,7 @@ export class MissionScreen {
       CAM_MODES.map((m) => {
         const b = el("button", {
           type: "button", class: "seg__btn", role: "tab",
-          "aria-selected": String(m.id === "chase"), text: m.label,
+          "aria-selected": String(m.id === "chase"), text: m.label, title: m.title,
           onClick: () => this.viewer?.setCameraMode(m.id),
         });
         this.camModeBtns[m.id] = b;
@@ -112,32 +111,32 @@ export class MissionScreen {
       }),
     );
 
+    const viewMenu = el("div", { class: "view-menu", hidden: true }, [
+      viewToggle("Planned route", true, (on) => { this.viewer.showPlanned = on; this.viewer.invalidate(); }),
+      viewToggle("Flown path", true, (on) => { this.viewer.showFlown = on; this.viewer.invalidate(); }),
+      el("div", { class: "map-menu__sep" }),
+      viewToggle("Block Va Stealth Black", false, (on) => { this.viewer.stealthLivery = on; this.viewer.invalidate(); }),
+    ]);
+    const viewBtn = icon("tune", "View options", (e) => {
+      e.stopPropagation();
+      viewMenu.hidden = !viewMenu.hidden;
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!viewMenu.hidden && !viewMenu.contains(e.target) && !viewBtn.contains(e.target)) viewMenu.hidden = true;
+    });
+
     this.viewerPane = el("section", { class: "mc-pane mc-pane--3d" }, [
       el("div", { class: "instr" }, [
         canvas,
         el("div", { class: "instr__controls" }, [
           camSeg,
-          icon("center_focus_strong", "Recenter Chase view", () => this.viewer?.resetView()),
-          icon("route", "Toggle planned trajectory", (e) => {
-            this.viewer.showPlanned = !this.viewer.showPlanned;
-            e.currentTarget.style.opacity = this.viewer.showPlanned ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
-          icon("timeline", "Toggle flown flight path", (e) => {
-            this.viewer.showFlown = !this.viewer.showFlown;
-            e.currentTarget.style.opacity = this.viewer.showFlown ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
-          icon("terrain", "Toggle terrain mesh", (e) => {
-            this.viewer.showTerrain = !this.viewer.showTerrain;
-            e.currentTarget.style.opacity = this.viewer.showTerrain ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
+          viewBtn,
           icon("open_in_full", "Toggle fullscreen 3D view", () => {
             this.viewerPane.classList.toggle("is-fullscreen-pane");
             this._invalidateViews();
           }),
         ]),
+        viewMenu,
         el("div", { class: "instr__hud instr__hud--br", html: "<b>Drag</b> orbit · <b>scroll</b> zoom" }),
         this.viewHud,
         el("div", { class: "instr__legend" }, [
@@ -830,6 +829,10 @@ export class MissionScreen {
 // --- helpers ----------------------------------------------------------------
 function icon(name, title, onClick) {
   return el("button", { type: "button", class: "instr__btn", title, "aria-label": title, onClick }, [el("span", { class: "mi", text: name })]);
+}
+function viewToggle(label, checked, onChange) {
+  const input = el("input", { type: "checkbox", checked, onChange: (e) => onChange(e.target.checked) });
+  return el("label", { class: "map-menu__row" }, [input, el("span", { text: label })]);
 }
 function leg(colorVar, label, dashed) {
   return el("span", {}, [el("i", { style: { color: `var(${colorVar})`, borderTopStyle: dashed ? "dashed" : "solid" } }), el("span", { text: label })]);

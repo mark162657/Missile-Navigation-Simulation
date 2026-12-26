@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_wgpu_iran_terrain_renders_ground_pixels() {
-        use crate::viewer3d::gpu::{MSAA_SAMPLES, SkyUniforms, TerrainUniforms};
+        use crate::viewer3d::gpu::{SkyUniforms, TerrainUniforms};
         use crate::viewer3d::mesh_gen::build_terrain_mesh;
         use glam::{Mat4, Vec3};
 
@@ -242,7 +242,7 @@ mod tests {
         let patch = dem.sample_3d_patch(&corridor, 256);
         let (verts, indices) = build_terrain_mesh(&patch, lat0, lon0);
 
-        let mut res = Gpu3dResources::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut res = Gpu3dResources::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         res.upload_terrain(&device, &queue, 202, 1, &verts, &indices, patch.z_min, None);
 
         // Camera chasing missile at 32.56N, 51.407E, ALT 2241m (AGL ~617m), v_exag=1.5
@@ -266,15 +266,15 @@ mod tests {
         let proj = Mat4::perspective_infinite_reverse_rh(fov_y, 1.0, near);
         let vp = proj * Mat4::look_to_rh(eye, forward, up);
 
-        let sun = Vec3::new(-0.58, 0.44, 0.68).normalize();
+        let sun = Vec3::new(-0.62, 0.48, 0.62).normalize();
         let sky = SkyUniforms {
             cam_f_tan: [forward.x, forward.y, forward.z, (fov_y * 0.5).tan()],
             cam_r_asp: [right.x, right.y, right.z, 1.0],
             cam_u_time: [up.x, up.y, up.z, 1.0],
             sun_int: [sun.x, sun.y, sun.z, 1.0],
-            zenith: [0.08, 0.24, 0.54, 1.0],
-            horizon: [0.62, 0.74, 0.86, 1.0],
-            sun_tint: [0.98, 0.86, 0.70, 1.0],
+            zenith: [0.018, 0.078, 0.245, 1.0],
+            horizon: [0.53, 0.72, 0.99, 1.0],
+            sun_tint: [1.36, 0.99, 0.62, 1.0],
         };
         queue.write_buffer(&res.sky_ubuf, 0, bytemuck::bytes_of(&sky));
 
@@ -282,13 +282,13 @@ mod tests {
             vp: vp.to_cols_array_2d(),
             cam_pos_exag: [eye.x, eye.y, eye.z, v_exag],
             sun_dir_time: [sun.x, sun.y, sun.z, 1.0],
-            fog_col_dens: [0.62, 0.74, 0.86, 1.0 / 48_000.0],
-            sun_col_amb: [2.85, 2.70, 2.45, 0.10],
+            fog_col_dens: [0.53, 0.72, 0.99, 1.0 / 24_500.0],
+            sun_col_amb: [4.25, 3.62, 2.89, 0.08],
             light_pos_rad: [0.0; 4],
             light_col: [0.0; 4],
             merc_bounds: [0.0, 0.0, 1.0, 1.0],
             elev_params: [patch.z_min, patch.z_max, 100.0, 0.0],
-            mode_flags: [0.0, 0.0, 0.0, 0.0],
+            mode_flags: [0.0, 0.0, 0.0, 1.0],
         };
         queue.write_buffer(&res.terrain_ubuf_main, 0, bytemuck::bytes_of(&tu_main));
         let mut tu_apron = tu_main;
@@ -296,39 +296,18 @@ mod tests {
         queue.write_buffer(&res.terrain_ubuf_apron, 0, bytemuck::bytes_of(&tu_apron));
 
         let size = 64u32; // bytes_per_row = 64 * 4 = 256 (aligned!)
-        let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("t_msaa"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: res.offscreen_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("t_resolve"),
+        res.ensure_viewport(&device, 202, size, size);
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("t_out"),
             size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: res.offscreen_format,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("t_depth"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let msaa_view = msaa_tex.create_view(&Default::default());
-        let resolve_view = resolve_tex.create_view(&Default::default());
-        let depth_view = depth_tex.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
 
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
@@ -337,20 +316,21 @@ mod tests {
             mapped_at_creation: false,
         });
 
+        let target = res.viewports.get(&202).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("test_pass"),
+                label: Some("test_hdr_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &msaa_view,
-                    resolve_target: Some(&resolve_view),
+                    view: &target.msaa_view,
+                    resolve_target: Some(&target.resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: &target.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Store,
@@ -366,6 +346,7 @@ mod tests {
 
             let terr = res.terrains.get(&202).unwrap();
             pass.set_pipeline(&res.terrain_pipeline);
+            pass.set_bind_group(2, &res.noise_bg, &[]);
             pass.set_bind_group(0, &res.terrain_bg_apron, &[]);
             pass.set_bind_group(1, &res.fallback_sat_bg, &[]);
             pass.set_vertex_buffer(0, terr.apron_vbo.slice(..));
@@ -378,9 +359,47 @@ mod tests {
             pass.set_index_buffer(terr.ibo.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..terr.index_count, 0, 0..1);
         }
+        {
+            let mut bpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_bloom_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.bloom_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            bpass.set_pipeline(&res.bloom_pipeline);
+            bpass.set_bind_group(0, &target.bloom_bg, &[]);
+            bpass.draw(0..3, 0..1);
+        }
+        {
+            let mut ppass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_post_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            ppass.set_pipeline(&res.blit_pipeline);
+            ppass.set_bind_group(0, &target.blit_bg, &[]);
+            ppass.draw(0..3, 0..1);
+        }
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &resolve_tex,
+                texture: &out_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -413,24 +432,31 @@ mod tests {
         let top_px = px(32, 4);
         let mid_px = px(32, 32);
         let bot_px = px(32, 56);
+        // Sample across the top sky band so a single sunlit cloud puff doesn't mask blue sky
+        let blue_sky_px = (0..size)
+            .filter(|&x| {
+                let c = px(x, 2);
+                c[2] > c[0] && c[2] > 140
+            })
+            .count();
         eprintln!(
-            "Iran 3D test pixels — top(sky)={top_px:?}, mid(terrain)={mid_px:?}, bot(terrain)={bot_px:?}, z=[{:.0},{:.0}]",
+            "Iran 3D test pixels — top(sky)={top_px:?}, mid(terrain)={mid_px:?}, bot(terrain)={bot_px:?}, blue_sky={blue_sky_px}/{size}, z=[{:.0},{:.0}]",
             patch.z_min, patch.z_max
         );
-        // Bottom half MUST be warm desert terrain (R > B), NOT sky below_col (166, 178, 187)!
+        // Bottom half MUST be warm desert/montane terrain (R > B), NOT sky below_col!
         assert!(
             bot_px[0] > bot_px[2],
-            "Expected warm Iran desert ground at bottom of viewport, got {bot_px:?}"
+            "Expected warm Iran ground at bottom of viewport, got {bot_px:?}"
         );
         assert_ne!(
             [bot_px[0], bot_px[1], bot_px[2]],
             [166, 178, 187],
             "Ground was missing (showing sky below_col)"
         );
-        // Top of viewport at el=0.24 should be sky (B > R)
+        // Top sky band should contain blue sky (even with volumetric clouds present)
         assert!(
-            top_px[2] > top_px[0],
-            "Expected blue sky at top of viewport, got {top_px:?}"
+            blue_sky_px >= (size as usize) / 4,
+            "Expected blue sky pixels along top band, got {blue_sky_px}/{size} (sample {top_px:?})"
         );
     }
 }

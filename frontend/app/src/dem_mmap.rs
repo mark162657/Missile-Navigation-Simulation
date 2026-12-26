@@ -394,6 +394,7 @@ pub struct TerrainPatch {
 
 impl TerrainPatch {
     /// Exact triangle-interpolated elevation matching the 3D terrain mesh diagonal split.
+    #[allow(dead_code)]
     pub fn ground_m_at(&self, lat: f64, lon: f64) -> Option<f32> {
         let b = &self.bounds;
         if lat < b.south || lat > b.north || lon < b.west || lon > b.east {

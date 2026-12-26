@@ -852,3 +852,15 @@ body.is-resizing-row, body.is-resizing-row * { cursor: row-resize !important; us
 @media (prefers-reduced-motion: reduce) {
   .instr__btn:active, .timeline__play:active, .btn:active { transform: none; }
 }
+
+/* The optical HUD replaces duplicate telemetry and the path legend in FPV. */
+.instr:has(> canvas[data-camera="seeker"]) > :is(.instr__hud, .instr__legend) {
+  display: none;
+}
+.view-menu {
+  position: absolute; top: 48px; right: 10px; z-index: 6; min-width: 196px;
+  padding: 6px; border-radius: var(--r-md);
+  background: var(--surface); border: 1px solid var(--line-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  animation: menu-in var(--dur-fast) var(--ease-out);
+}

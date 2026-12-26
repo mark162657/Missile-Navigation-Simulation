@@ -13,10 +13,9 @@ import { Player } from "./player.js";
 const SPEEDS = [0.5, 1, 2, 5, 10];
 const STAGE_COLORS = { BOOST: "--c-boost", CRUISE: "--c-actual", TERMINAL: "--c-terminal", IMPACT: "--c-terminal", PRE_LAUNCHED: "--ink-3" };
 const CAM_MODES = [
-  { id: "chase", label: "Chase" },
-  { id: "orbit", label: "Orbit" },
-  { id: "seeker", label: "Seeker" },
-  { id: "overview", label: "Overview" },
+  { id: "chase", label: "Chase", title: "Follow missile (drag to orbit, click again to recenter)" },
+  { id: "seeker", label: "Seeker", title: "First-person nose seeker HUD" },
+  { id: "overview", label: "Overview", title: "Frame full mission route" },
 ];
 
 export class ReportScreen {
@@ -54,47 +53,47 @@ export class ReportScreen {
     });
     this.map = new MapPanel(this.mapPane, { legend: "mission", extraControls: [mapExpand] });
 
-    // 2. 3D Replay pane with full Chase/Orbit/Seeker/Overview cameras
+    // 2. 3D Replay pane with Chase / Seeker / Overview cameras
     const canvas = el("canvas");
     this.camModeBtns = {};
     const camSeg = el("div", { class: "seg", role: "tablist", "aria-label": "Replay 3D camera" },
       CAM_MODES.map((m) => {
         const b = el("button", {
           type: "button", class: "seg__btn", role: "tab",
-          "aria-selected": String(m.id === "chase"), text: m.label,
+          "aria-selected": String(m.id === "chase"), text: m.label, title: m.title,
           onClick: () => this.viewer?.setCameraMode(m.id),
         });
         this.camModeBtns[m.id] = b;
         return b;
       }),
     );
+    const viewMenu = el("div", { class: "view-menu", hidden: true }, [
+      viewToggle("Planned route", true, (on) => { this.viewer.showPlanned = on; this.viewer.invalidate(); }),
+      viewToggle("Flown path", true, (on) => { this.viewer.showFlown = on; this.viewer.invalidate(); }),
+      el("div", { class: "map-menu__sep" }),
+      viewToggle("Block Va Stealth Black", false, (on) => { this.viewer.stealthLivery = on; this.viewer.invalidate(); }),
+    ]);
+    const viewBtn = icon("tune", "View options", (e) => {
+      e.stopPropagation();
+      viewMenu.hidden = !viewMenu.hidden;
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!viewMenu.hidden && !viewMenu.contains(e.target) && !viewBtn.contains(e.target)) viewMenu.hidden = true;
+    });
+
     this.viewerPane = el("section", { class: "rp-pane rp-pane--3d" }, [
       el("div", { class: "instr" }, [
         canvas,
         el("div", { class: "instr__hud instr__hud--br", html: "<b>Drag</b> orbit · <b>scroll</b> zoom" }),
         el("div", { class: "instr__controls" }, [
           camSeg,
-          icon("center_focus_strong", "Recenter Chase view", () => this.viewer?.resetView()),
-          icon("route", "Toggle planned trajectory", (e) => {
-            this.viewer.showPlanned = !this.viewer.showPlanned;
-            e.currentTarget.style.opacity = this.viewer.showPlanned ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
-          icon("timeline", "Toggle flown flight path", (e) => {
-            this.viewer.showFlown = !this.viewer.showFlown;
-            e.currentTarget.style.opacity = this.viewer.showFlown ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
-          icon("terrain", "Toggle terrain", (e) => {
-            this.viewer.showTerrain = !this.viewer.showTerrain;
-            e.currentTarget.style.opacity = this.viewer.showTerrain ? "1" : "0.42";
-            this.viewer.invalidate();
-          }),
+          viewBtn,
           icon("open_in_full", "Fullscreen 3D replay", () => {
             this.viewerPane.classList.toggle("is-fullscreen-pane");
             requestAnimationFrame(() => this.viewer?.invalidate());
           }),
         ]),
+        viewMenu,
       ]),
     ]);
     this.viewer = new Viewer3D(canvas);
@@ -480,6 +479,10 @@ function short(id) {
     .replace(/(\d{2})-(\d{2})-(\d{2})$/, "$1:$2:$3");
 }
 function icon(name, title, onClick) { return el("button", { type: "button", class: "instr__btn", title, "aria-label": title, onClick }, [el("span", { class: "mi", text: name })]); }
+function viewToggle(label, checked, onChange) {
+  const input = el("input", { type: "checkbox", checked, onChange: (e) => onChange(e.target.checked) });
+  return el("label", { class: "map-menu__row" }, [input, el("span", { text: label })]);
+}
 function title(t) { return el("div", { class: "label", style: { margin: "12px 0 6px" }, text: t }); }
 function state(ic, t, m) { return el("div", { class: "state" }, [el("span", { class: "mi", text: ic }), el("span", { class: "state__title", text: t }), el("span", { class: "state__msg", text: m })]); }
 function tile(k, v, u) { return el("div", { class: "metric-tile" }, [el("div", { class: "metric-tile__k", text: k }), el("div", { class: "metric-tile__v" }, [document.createTextNode(v), u ? el("span", { class: "metric-tile__u", text: u }) : ""])]); }

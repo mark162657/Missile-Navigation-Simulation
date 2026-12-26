@@ -37,14 +37,10 @@ pub struct Map2DWidget {
     pub basemap: BasemapProvider,
     pub show_dem_overlay: bool,
     pub show_dem_bounds: bool,
-    pub dem_opacity: f32,
-    pub dem_hypsometric: bool,
     pub dem_contours: bool,
     pub show_planned: bool,
     pub show_flown: bool,
     pub show_ekf: bool,
-    pub show_markers: bool,
-    pub show_pullup: bool,
     pub show_layers_menu: bool,
 
     // Cached GPU textures
@@ -63,16 +59,12 @@ impl Map2DWidget {
             zoom: 5.0,
             initialized: false,
             basemap: BasemapProvider::Satellite,
-            show_dem_overlay: true,
+            show_dem_overlay: false,
             show_dem_bounds: true,
-            dem_opacity: 0.35,
-            dem_hypsometric: true,
             dem_contours: true,
             show_planned: true,
             show_flown: true,
             show_ekf: true,
-            show_markers: true,
-            show_pullup: true,
             show_layers_menu: false,
             tile_textures: HashMap::new(),
             tile_lru: VecDeque::new(),
@@ -219,6 +211,9 @@ impl Map2DWidget {
         }
 
         // Map pan & zoom-to-cursor
+        if response.drag_started() {
+            self.show_layers_menu = false;
+        }
         if response.dragged_by(egui::PointerButton::Primary) && self.drag_pin == DragPin::None {
             let delta = response.drag_delta();
             let wp = self.world_px();
@@ -239,27 +234,36 @@ impl Map2DWidget {
                 self.center_my = (my_b - (mouse.y as f64 - rect.center().y as f64) / wp).clamp(0.0, 1.0);
             }
         }
-        if response.clicked() && allow_edit_pins && self.drag_pin == DragPin::None {
-            if let Some(pt) = response.interact_pointer_pos() {
-                let (lat, lon) = self.unproject(pt, rect);
-                action = MapAction::Clicked(lat, lon);
+        if response.clicked() && self.drag_pin == DragPin::None {
+            if self.show_layers_menu {
+                self.show_layers_menu = false;
+            } else if allow_edit_pins {
+                if let Some(pt) = response.interact_pointer_pos() {
+                    let (lat, lon) = self.unproject(pt, rect);
+                    action = MapAction::Clicked(lat, lon);
+                }
             }
         }
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, if p.dark { Color32::from_rgb(13, 17, 23) } else { Color32::from_rgb(225, 231, 238) });
 
-        // 1. XYZ Basemap Tiles (Satellite / Topo / OpenTopo / Dark)
+        // 1. Satellite Basemap Tiles (with instant local DEM fallback behind unloaded/offline tiles)
         if self.basemap != BasemapProvider::None {
+            if let Some(d) = dem {
+                if !self.all_visible_tiles_cached(rect) {
+                    self.draw_dem_overlay(ui.ctx(), &painter, rect, d, 1.0, p.dark);
+                }
+            }
             self.draw_basemap_tiles(ui.ctx(), &painter, rect, tile_cache);
         }
 
-        // 2. Local Memory-Mapped DEM Relief + Contours Overlay (adjustable opacity, works 100% offline!)
+        // 2. Local Memory-Mapped DEM Relief + Contours (full in DEM mode, optional 38% blend over Sat)
         if let Some(d) = dem {
             let eff_opacity = if self.basemap == BasemapProvider::None {
                 1.0
             } else if self.show_dem_overlay {
-                self.dem_opacity
+                0.38
             } else {
                 0.0
             };
@@ -352,26 +356,22 @@ impl Map2DWidget {
         }
 
         // 8. Target Blast Radius Circle (exact meter scale!)
-        if self.show_markers {
-            if let Some(t) = target {
-                let c = self.project(t[0], t[1], rect);
-                let meters_per_px = (40_075_016.686 * t[0].to_radians().cos()) / self.world_px();
-                let rad_px = (blast_radius_m / meters_per_px.max(0.01)) as f32;
-                if rad_px >= 3.0 && rad_px < 400.0 {
-                    painter.circle_filled(c, rad_px, p.target.gamma_multiply(0.16));
-                    painter.circle_stroke(c, rad_px, Stroke::new(1.2, p.target.gamma_multiply(0.8)));
-                }
+        if let Some(t) = target {
+            let c = self.project(t[0], t[1], rect);
+            let meters_per_px = (40_075_016.686 * t[0].to_radians().cos()) / self.world_px();
+            let rad_px = (blast_radius_m / meters_per_px.max(0.01)) as f32;
+            if rad_px >= 3.0 && rad_px < 400.0 {
+                painter.circle_filled(c, rad_px, p.target.gamma_multiply(0.16));
+                painter.circle_stroke(c, rad_px, Stroke::new(1.2, p.target.gamma_multiply(0.8)));
             }
         }
 
         // 9. Terminal Pull-Up Marker
-        if self.show_pullup {
-            if let Some(pu) = pullup {
-                let pt = self.project(pu[0], pu[1], rect);
-                painter.circle_stroke(pt, 6.5, Stroke::new(1.8, p.terminal));
-                painter.circle_filled(pt, 2.2, p.terminal);
-                draw_map_label(&painter, pt + Vec2::new(10.0, -9.0), "Pull-up", p.terminal);
-            }
+        if let Some(pu) = pullup {
+            let pt = self.project(pu[0], pu[1], rect);
+            painter.circle_stroke(pt, 6.5, Stroke::new(1.8, p.terminal));
+            painter.circle_filled(pt, 2.2, p.terminal);
+            draw_map_label(&painter, pt + Vec2::new(10.0, -9.0), "Pull-up", p.terminal);
         }
 
         // 10. Elevation Profile Hover-Sync Marker
@@ -382,15 +382,13 @@ impl Map2DWidget {
         }
 
         // 11. Launch & Target Pins
-        if self.show_markers {
-            if let Some(s) = start {
-                let pt = self.project(s[0], s[1], rect);
-                draw_pin(&painter, pt, p.launch, "Launch");
-            }
-            if let Some(t) = target {
-                let pt = self.project(t[0], t[1], rect);
-                draw_pin(&painter, pt, p.target, "Target");
-            }
+        if let Some(s) = start {
+            let pt = self.project(s[0], s[1], rect);
+            draw_pin(&painter, pt, p.launch, "Launch");
+        }
+        if let Some(t) = target {
+            let pt = self.project(t[0], t[1], rect);
+            draw_pin(&painter, pt, p.target, "Target");
         }
 
         // 12. Live / Replay Missile Marker
@@ -425,6 +423,30 @@ impl Map2DWidget {
         self.draw_toolbar(ui, rect, p, dem, plan, frames);
 
         action
+    }
+
+    fn all_visible_tiles_cached(&self, rect: Rect) -> bool {
+        let z = (self.zoom.round() as i32).clamp(1, self.basemap.max_zoom() as i32) as u8;
+        let n = (1u32 << z) as i64;
+        let wp = self.world_px();
+        let tx0 = ((self.center_mx - (rect.width() as f64 * 0.5) / wp) * n as f64).floor() as i64;
+        let tx1 = ((self.center_mx + (rect.width() as f64 * 0.5) / wp) * n as f64).floor() as i64;
+        let ty0 = (((self.center_my - (rect.height() as f64 * 0.5) / wp) * n as f64).floor() as i64).clamp(0, n - 1);
+        let ty1 = (((self.center_my + (rect.height() as f64 * 0.5) / wp) * n as f64).floor() as i64).clamp(0, n - 1);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let key = TileKey {
+                    provider: self.basemap,
+                    z,
+                    x: tx.rem_euclid(n) as u32,
+                    y: ty as u32,
+                };
+                if !self.tile_textures.contains_key(&key) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn draw_basemap_tiles(
@@ -528,9 +550,8 @@ impl Map2DWidget {
         // Quantize bounds slightly so we only re-rasterize when viewport changes meaningfully
         let q = (self.zoom * 2.0).round() as i32;
         let key = format!(
-            "{}:{}:{}:{}:{}:{:.3}:{:.3}:{:.3}:{:.3}",
+            "{}:{}:{}:{}:{:.3}:{:.3}:{:.3}:{:.3}",
             dem.meta.name,
-            self.dem_hypsometric,
             self.dem_contours,
             dark,
             q,
@@ -546,7 +567,7 @@ impl Map2DWidget {
         if need_rebuild {
             let rw = (rect.width() as usize).clamp(180, 560);
             let rh = (rect.height() as usize).clamp(140, 420);
-            let rgba = dem.render_2d_relief(&vb, rw, rh, self.dem_hypsometric, self.dem_contours, dark);
+            let rgba = dem.render_2d_relief(&vb, rw, rh, true, self.dem_contours, dark);
             let img = ColorImage::from_rgba_unmultiplied([rw, rh], &rgba);
             let handle = ctx.load_texture(format!("dem_overlay_{}", self.id_salt), img, TextureOptions::LINEAR);
             self.dem_tex = Some((key, vb.clone(), handle));
@@ -665,18 +686,10 @@ impl Map2DWidget {
                                 self.fit_bounds(&d.meta.bounds, rect.size());
                             }
                         }
-                        for prov in [
-                            BasemapProvider::None,
-                            BasemapProvider::Dark,
-                            BasemapProvider::Topo,
-                            BasemapProvider::Satellite,
-                        ] {
+                        for prov in [BasemapProvider::None, BasemapProvider::Satellite] {
                             let lbl = match prov {
                                 BasemapProvider::Satellite => "Sat",
-                                BasemapProvider::Topo => "Topo",
-                                BasemapProvider::Dark => "Dark",
                                 BasemapProvider::None => "DEM",
-                                BasemapProvider::Terrain => "OTM",
                             };
                             if seg_button(ui, &hud_p, lbl, self.basemap == prov).clicked() {
                                 self.basemap = prov;
@@ -687,10 +700,10 @@ impl Map2DWidget {
         });
 
         if self.show_layers_menu {
-            let w = 236.0;
+            let w = 192.0;
             let pop = Rect::from_min_size(
                 Pos2::new((rect.right() - w - 10.0).max(rect.left() + 10.0), rect.top() + 44.0),
-                Vec2::new(w, 286.0),
+                Vec2::new(w, 210.0),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(pop), |ui| {
                 egui::Frame::new()
@@ -699,38 +712,21 @@ impl Map2DWidget {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Map Layers").size(12.0).strong().color(p.ink));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Basemap").size(11.5).color(p.ink_muted));
-                            egui::ComboBox::from_id_salt(("map_bm_sel", self.id_salt))
-                                .selected_text(self.basemap.label())
-                                .width(136.0)
-                                .show_ui(ui, |ui| {
-                                    for bm in [
-                                        BasemapProvider::Satellite,
-                                        BasemapProvider::Topo,
-                                        BasemapProvider::Terrain,
-                                        BasemapProvider::Dark,
-                                        BasemapProvider::None,
-                                    ] {
-                                        ui.selectable_value(&mut self.basemap, bm, bm.label());
-                                    }
-                                });
-                        });
-                        ui.checkbox(&mut self.show_dem_bounds, "DEM coverage range");
-                        ui.checkbox(&mut self.show_dem_overlay, "DEM hillshade overlay");
-                        if self.show_dem_overlay && self.basemap != BasemapProvider::None {
-                            ui.add(egui::Slider::new(&mut self.dem_opacity, 0.05..=1.0).text("Opacity"));
-                        }
-                        ui.checkbox(&mut self.dem_hypsometric, "Elevation tint");
-                        ui.checkbox(&mut self.dem_contours, "Contour lines");
-                        ui.separator();
+                        ui.label(egui::RichText::new("Overlays").size(11.5).strong().color(p.ink));
+                        ui.add_space(2.0);
                         ui.checkbox(&mut self.show_planned, "Planned route");
-                        ui.checkbox(&mut self.show_flown, "Flown trajectory");
-                        ui.checkbox(&mut self.show_ekf, "EKF estimated track");
-                        ui.checkbox(&mut self.show_markers, "Launch / Target / Blast");
-                        ui.checkbox(&mut self.show_pullup, "Terminal pull-up");
+                        ui.checkbox(&mut self.show_flown, "Flown path");
+                        ui.checkbox(&mut self.show_ekf, "EKF track");
+                        ui.checkbox(&mut self.show_dem_bounds, "DEM bounds");
+                        ui.separator();
+                        if self.basemap == BasemapProvider::Satellite {
+                            ui.checkbox(&mut self.show_dem_overlay, "Relief overlay");
+                            if self.show_dem_overlay {
+                                ui.checkbox(&mut self.dem_contours, "Elevation contours");
+                            }
+                        } else {
+                            ui.checkbox(&mut self.dem_contours, "Elevation contours");
+                        }
                     });
             });
         }

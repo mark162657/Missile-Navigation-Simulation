@@ -1,7 +1,7 @@
 use crate::tile_cache::SatelliteMosaic;
 use crate::viewer3d::mesh_gen::{
     EffectVertex, MeshVertex, TerrainVertex, build_airframe_mesh, build_booster_mesh,
-    build_flame_mesh, build_horizon_apron, build_wing_mesh,
+    build_fin_mesh, build_flame_mesh, build_horizon_apron, build_wing_mesh,
 };
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
@@ -61,8 +61,10 @@ pub struct EffectUniforms {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct BlitUniforms {
-    pub target_is_srgb: f32,
-    pub _pad: [f32; 3],
+    /// x = target_is_srgb, y = vignette, z = flash, w = elapsed time (s)
+    pub flags: [f32; 4],
+    /// xy = exhaust screen uv (0..1, top-down), zw = (aspect/radius, 1/radius) or 0
+    pub heat: [f32; 4],
 }
 
 pub struct StaticMesh {
@@ -90,6 +92,9 @@ pub struct ViewportTarget {
     pub msaa_view: wgpu::TextureView,
     pub resolve_view: wgpu::TextureView,
     pub depth_view: wgpu::TextureView,
+    pub bloom_view: wgpu::TextureView,
+    pub bloom_bg: wgpu::BindGroup,
+    pub blit_ubuf: wgpu::Buffer,
     pub blit_bg: wgpu::BindGroup,
 }
 
@@ -97,6 +102,12 @@ pub struct ViewportTarget {
 pub struct Gpu3dResources {
     pub target_format: wgpu::TextureFormat,
     pub offscreen_format: wgpu::TextureFormat,
+
+    pub noise_bgl: wgpu::BindGroupLayout,
+    pub noise_bg: wgpu::BindGroup,
+    pub paint_bgl: wgpu::BindGroupLayout,
+    pub paint_bg_gray: wgpu::BindGroup,
+    pub paint_bg_stealth: wgpu::BindGroup,
 
     pub sky_pipeline: wgpu::RenderPipeline,
     pub sky_ubuf: wgpu::Buffer,
@@ -120,19 +131,22 @@ pub struct Gpu3dResources {
     pub effect_pipeline_additive: wgpu::RenderPipeline,
     pub effect_bgl: wgpu::BindGroupLayout,
 
+    pub bloom_pipeline: wgpu::RenderPipeline,
+    pub bloom_bgl: wgpu::BindGroupLayout,
+
     pub blit_pipeline: wgpu::RenderPipeline,
     pub blit_bgl: wgpu::BindGroupLayout,
     pub blit_sampler: wgpu::Sampler,
-    pub blit_ubuf: wgpu::Buffer,
 
     pub mesh_airframe: StaticMesh,
+    pub mesh_fin: StaticMesh,
     pub mesh_wing_r: StaticMesh,
     pub mesh_wing_l: StaticMesh,
     pub mesh_booster: StaticMesh,
     pub mesh_flame_outer: StaticMesh,
     pub mesh_flame_inner: StaticMesh,
 
-    /// Reusable dynamic vertex buffers for ribbons/sprites/meshes (avoids per-frame reallocs)
+    /// Reusable dynamic vertex buffer for ribbons & volumetric sprites
     pub dyn_effect_vbo: wgpu::Buffer,
     pub dyn_effect_cap: usize,
 
@@ -142,17 +156,51 @@ pub struct Gpu3dResources {
 
 impl Gpu3dResources {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
-        let offscreen_format = wgpu::TextureFormat::Rgba8Unorm;
+        let offscreen_format = wgpu::TextureFormat::Rgba16Float;
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
-        // --- Sky pipeline ---
+        // --- Shared periodic mipmapped FBM + gradient noise atlas (256x256) ---
+        let noise_bgl = texture_2d_bgl(device, "noise_bgl");
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("noise_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let noise_rgba = build_noise_atlas_rgba();
+        let noise_bg = create_texture_bg(device, queue, &noise_bgl, &noise_sampler, 256, 256, &noise_rgba);
+
+        // --- Procedural US Navy BGM-109E Block Vb (Gray) & Block Va MST (Stealth Black) liveries ---
+        let paint_bgl = texture_2d_bgl(device, "paint_bgl");
+        let paint_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("paint_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let paint_gray_rgba = build_tomahawk_livery_rgba(false);
+        let paint_bg_gray = create_texture_bg(device, queue, &paint_bgl, &paint_sampler, 2048, 512, &paint_gray_rgba);
+        let paint_stealth_rgba = build_tomahawk_livery_rgba(true);
+        let paint_bg_stealth = create_texture_bg(device, queue, &paint_bgl, &paint_sampler, 2048, 512, &paint_stealth_rgba);
+
+        // --- Sky pipeline (linear HDR + noise atlas clouds) ---
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky.wgsl").into()),
         });
         let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky_bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                tex_entry(1, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
         let sky_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sky_ubuf"),
@@ -160,13 +208,17 @@ impl Gpu3dResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Reuse the noise atlas texture view inside sky_bg by creating a dedicated view
+        let noise_tex_sky = create_mipmapped_rgba_tex(device, queue, "sky_noise_tex", 256, 256, &noise_rgba);
+        let noise_view_sky = noise_tex_sky.create_view(&Default::default());
         let sky_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky_bg"),
             layout: &sky_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: sky_ubuf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: sky_ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view_sky) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_sampler) },
+            ],
         });
         let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky_pl"),
@@ -209,7 +261,7 @@ impl Gpu3dResources {
             cache: None,
         });
 
-        // --- Terrain pipeline (Reversed-Z GreaterEqual!) ---
+        // --- Terrain pipeline (Reversed-Z GreaterEqual + Satellite + Noise Atlas) ---
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/terrain.wgsl").into()),
@@ -218,27 +270,7 @@ impl Gpu3dResources {
             label: Some("terrain_bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
-        let sat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sat_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let sat_bgl = texture_2d_bgl(device, "sat_bgl");
         let sat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sat_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -275,7 +307,7 @@ impl Gpu3dResources {
 
         let terrain_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain_pl"),
-            bind_group_layouts: &[&terrain_bgl, &sat_bgl],
+            bind_group_layouts: &[&terrain_bgl, &sat_bgl, &noise_bgl],
             push_constant_ranges: &[],
         });
         let terrain_vbuf_layout = wgpu::VertexBufferLayout {
@@ -286,6 +318,7 @@ impl Gpu3dResources {
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 32, shader_location: 3 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 40, shader_location: 4 },
             ],
         };
         let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -328,7 +361,7 @@ impl Gpu3dResources {
             cache: None,
         });
 
-        // --- PBR Mesh pipelines (opaque, alpha, additive flame) ---
+        // --- PBR Mesh pipelines (opaque, alpha, additive flame + livery paint_bgl) ---
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mesh.wgsl").into()),
@@ -339,7 +372,7 @@ impl Gpu3dResources {
         });
         let mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh_pl"),
-            bind_group_layouts: &[&mesh_bgl],
+            bind_group_layouts: &[&mesh_bgl, &paint_bgl],
             push_constant_ranges: &[],
         });
         let mk_mesh_pipe = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool| {
@@ -399,7 +432,7 @@ impl Gpu3dResources {
         let mesh_pipeline_alpha = mk_mesh_pipe("mesh_alpha", Some(wgpu::BlendState::ALPHA_BLENDING), false);
         let mesh_pipeline_additive = mk_mesh_pipe("mesh_add", Some(additive_blend), false);
 
-        // --- Effects (ribbons & sprites) pipelines ---
+        // --- Effects (ribbons, billowing smoke, sprites) pipelines ---
         let effect_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("effect_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/effects.wgsl").into()),
@@ -410,7 +443,7 @@ impl Gpu3dResources {
         });
         let effect_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("effect_pl"),
-            bind_group_layouts: &[&effect_bgl],
+            bind_group_layouts: &[&effect_bgl, &noise_bgl],
             push_constant_ranges: &[],
         });
         let mk_eff_pipe = |label: &str, blend: wgpu::BlendState| {
@@ -461,7 +494,44 @@ impl Gpu3dResources {
         let effect_pipeline_alpha = mk_eff_pipe("eff_alpha", wgpu::BlendState::ALPHA_BLENDING);
         let effect_pipeline_additive = mk_eff_pipe("eff_add", additive_blend);
 
-        // --- Blit pipeline into egui render pass ---
+        // --- Quarter-res HDR Bloom pass ---
+        let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bloom_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bloom.wgsl").into()),
+        });
+        let bloom_bgl = texture_2d_bgl(device, "bloom_bgl");
+        let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom_pl"),
+            bind_group_layouts: &[&bloom_bgl],
+            push_constant_ranges: &[],
+        });
+        let bloom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bloom_pipeline"),
+            layout: Some(&bloom_pl),
+            vertex: wgpu::VertexState {
+                module: &bloom_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bloom_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // --- Post-process & Blit pipeline into egui render pass ---
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
@@ -469,38 +539,19 @@ impl Gpu3dResources {
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                tex_entry(0, wgpu::ShaderStages::FRAGMENT),
+                tex_entry(1, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("blit_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
-        });
-        let blit_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("blit_ubuf"),
-            contents: bytemuck::bytes_of(&BlitUniforms {
-                target_is_srgb: if target_format.is_srgb() { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
         });
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit_pl"),
@@ -542,7 +593,7 @@ impl Gpu3dResources {
             count: verts.len() as u32,
         };
 
-        let dyn_effect_cap = 32_768;
+        let dyn_effect_cap = 49_152;
         let dyn_effect_vbo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dyn_effect_vbo"),
             size: (dyn_effect_cap * std::mem::size_of::<EffectVertex>()) as u64,
@@ -553,6 +604,11 @@ impl Gpu3dResources {
         Self {
             target_format,
             offscreen_format,
+            noise_bgl,
+            noise_bg,
+            paint_bgl,
+            paint_bg_gray,
+            paint_bg_stealth,
             sky_pipeline,
             sky_ubuf,
             sky_bg,
@@ -571,11 +627,13 @@ impl Gpu3dResources {
             effect_pipeline_alpha,
             effect_pipeline_additive,
             effect_bgl,
+            bloom_pipeline,
+            bloom_bgl,
             blit_pipeline,
             blit_bgl,
             blit_sampler,
-            blit_ubuf,
             mesh_airframe: upload("airframe", &build_airframe_mesh()),
+            mesh_fin: upload("fin", &build_fin_mesh()),
             mesh_wing_r: upload("wing_r", &build_wing_mesh(1.0)),
             mesh_wing_l: upload("wing_l", &build_wing_mesh(-1.0)),
             mesh_booster: upload("booster", &build_booster_mesh()),
@@ -596,8 +654,10 @@ impl Gpu3dResources {
             None => true,
         };
         if needs_rebuild {
+            let bloom_w = w.div_ceil(4).max(1);
+            let bloom_h = h.div_ceil(4).max(1);
             let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("vp_msaa"),
+                label: Some("vp_msaa_hdr"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: MSAA_SAMPLES,
@@ -607,8 +667,18 @@ impl Gpu3dResources {
                 view_formats: &[],
             });
             let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("vp_resolve"),
+                label: Some("vp_resolve_hdr"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.offscreen_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let bloom_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("vp_bloom_hdr"),
+                size: wgpu::Extent3d { width: bloom_w, height: bloom_h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -628,14 +698,32 @@ impl Gpu3dResources {
             });
             let msaa_view = msaa_tex.create_view(&Default::default());
             let resolve_view = resolve_tex.create_view(&Default::default());
+            let bloom_view = bloom_tex.create_view(&Default::default());
             let depth_view = depth_tex.create_view(&Default::default());
+            let bloom_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vp_bloom_bg"),
+                layout: &self.bloom_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_sampler) },
+                ],
+            });
+            let blit_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vp_blit_ubuf"),
+                contents: bytemuck::bytes_of(&BlitUniforms {
+                    flags: [if self.target_format.is_srgb() { 1.0 } else { 0.0 }, 0.17, 0.0, 0.0],
+                    heat: [0.0; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
             let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("vp_blit_bg"),
                 layout: &self.blit_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_sampler) },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.blit_ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bloom_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.blit_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: blit_ubuf.as_entire_binding() },
                 ],
             });
             self.viewports.insert(
@@ -646,6 +734,9 @@ impl Gpu3dResources {
                     msaa_view,
                     resolve_view,
                     depth_view,
+                    bloom_view,
+                    bloom_bg,
+                    blit_ubuf,
                     blit_bg,
                 },
             );
@@ -674,7 +765,7 @@ impl Gpu3dResources {
             contents: bytemuck::cast_slice(indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let (ap_v, ap_i) = build_horizon_apron(z_min - 55.0);
+        let (ap_v, ap_i) = build_horizon_apron(z_min - 40.0);
         let apron_vbo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("apron_vbo"),
             contents: bytemuck::cast_slice(&ap_v),
@@ -776,6 +867,38 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
     }
 }
 
+fn tex_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn texture_2d_bgl(device: &wgpu::Device, label: &str) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            tex_entry(0, wgpu::ShaderStages::FRAGMENT),
+            sampler_entry(1, wgpu::ShaderStages::FRAGMENT),
+        ],
+    })
+}
+
 fn downsample_rgba_2x(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
@@ -803,15 +926,14 @@ fn downsample_rgba_2x(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     (nw, nh, dst)
 }
 
-fn create_texture_bg(
+fn create_mipmapped_rgba_tex(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
+    label: &str,
     width: u32,
     height: u32,
     rgba: &[u8],
-) -> wgpu::BindGroup {
+) -> wgpu::Texture {
     let w0 = width.max(1);
     let h0 = height.max(1);
     let mip_levels = if w0 > 1 || h0 > 1 {
@@ -825,7 +947,7 @@ fn create_texture_bg(
         depth_or_array_layers: 1,
     };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("sat_drape_tex"),
+        label: Some(label),
         size,
         mip_level_count: mip_levels,
         sample_count: 1,
@@ -867,14 +989,278 @@ fn create_texture_bg(
             owned = next;
         }
     }
+    tex
+}
 
+fn create_texture_bg(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::BindGroup {
+    let tex = create_mipmapped_rgba_tex(device, queue, "tex_2d", width, height, rgba);
     let view = tex.create_view(&Default::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sat_bg"),
+        label: Some("tex_2d_bg"),
         layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
     })
+}
+
+/// Periodic 256x256 FBM + analytical derivative + white-noise atlas matching web2's `buildNoise`.
+fn build_noise_atlas_rgba() -> Vec<u8> {
+    const N: usize = 256;
+    let mut rng_a: u32 = 519;
+    let mut next_rng = || -> f32 {
+        rng_a = rng_a.wrapping_add(0x6D2B_79F5);
+        let mut t = (rng_a ^ (rng_a >> 15)).wrapping_mul(1 | rng_a);
+        t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
+        ((t ^ (t >> 14)) as f32) / 4294967296.0
+    };
+
+    let mut field = vec![0.0f32; N * N * 3];
+    let mut cells = 4usize;
+    let mut gain = 0.46f32;
+    while cells <= 128 {
+        let mut lattice = vec![0.0f32; cells * cells];
+        for v in &mut lattice {
+            *v = next_rng();
+        }
+        let at = |x: usize, y: usize| lattice[(y % cells) * cells + (x % cells)];
+        for y in 0..N {
+            let fy_full = (y * cells) as f32 / N as f32;
+            let j = fy_full.floor() as usize;
+            let v = fy_full - j as f32;
+            let fy = v * v * (3.0 - 2.0 * v);
+            for x in 0..N {
+                let fx_full = (x * cells) as f32 / N as f32;
+                let i = fx_full.floor() as usize;
+                let u = fx_full - i as f32;
+                let fx = u * u * (3.0 - 2.0 * u);
+                let a = at(i, j);
+                let b = at(i + 1, j);
+                let c = at(i, j + 1);
+                let d = at(i + 1, j + 1);
+                let top = a + (b - a) * fx;
+                let bottom = c + (d - c) * fx;
+                let k = (y * N + x) * 3;
+                field[k] += gain * (top + fy * (bottom - top) - 0.5);
+                let weight = gain * cells as f32 * 0.22;
+                field[k + 1] += weight * u * (1.0 - u) * ((b - a) * (1.0 - fy) + (d - c) * fy);
+                field[k + 2] += weight * v * (1.0 - v) * (bottom - top);
+            }
+        }
+        cells *= 2;
+        gain *= 0.55;
+    }
+
+    let mut pixels = vec![0u8; N * N * 4];
+    for i in 0..N * N {
+        for j in 0..3 {
+            pixels[4 * i + j] = (128.0 + 316.0 * field[3 * i + j]).clamp(0.0, 255.0) as u8;
+        }
+        pixels[4 * i + 3] = (next_rng() * 255.0).clamp(0.0, 255.0) as u8;
+    }
+    pixels
+}
+
+/// Procedural 2048x512 authentic US Navy BGM-109E Tomahawk Block V / Va livery:
+/// - Panel seams, circumferential section fastener rows, longitudinal dorsal rivet line
+/// - Authentic US NAVY / BGM-109E BLK V (or MST) low-vis tactical stencils
+/// - Inspection hatches, intake fastener ring, lifting marks, and aft exhaust warning markings
+fn build_tomahawk_livery_rgba(stealth_black: bool) -> Vec<u8> {
+    const W: usize = 2048;
+    const H: usize = 512;
+    let mut buf = vec![0u8; W * H * 4];
+
+    let blend_px = |buf: &mut [u8], x: i32, y: i32, col: [u8; 4]| {
+        if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 {
+            return;
+        }
+        let idx = ((y as usize) * W + (x as usize)) * 4;
+        let sa = col[3] as f32 / 255.0;
+        let da = buf[idx + 3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 1e-5 {
+            return;
+        }
+        for c in 0..3 {
+            let sc = col[c] as f32;
+            let dc = buf[idx + c] as f32;
+            buf[idx + c] = ((sc * sa + dc * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0) as u8;
+        }
+        buf[idx + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+    };
+
+    let fill_rect = |buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, col: [u8; 4]| {
+        for y in y0.max(0)..(y0 + h).min(H as i32) {
+            for x in x0.max(0)..(x0 + w).min(W as i32) {
+                blend_px(buf, x, y, col);
+            }
+        }
+    };
+
+    let stroke_rect = |buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, t: i32, col: [u8; 4]| {
+        fill_rect(buf, x0, y0, w, t, col);
+        fill_rect(buf, x0, y0 + h - t, w, t, col);
+        fill_rect(buf, x0, y0 + t, t, h - 2 * t, col);
+        fill_rect(buf, x0 + w - t, y0 + t, t, h - 2 * t, col);
+    };
+
+    // High-contrast low-vis ink & highlights tuned for Haze Gray vs 2026 Stealth Black MST
+    let (ink, subtle, seam_dark, seam_hi, accent) = if stealth_black {
+        (
+            [0x9a, 0xa2, 0xaa, 0xc8], // Muted tactical low-vis light gray stencil on black
+            [0x6e, 0x76, 0x80, 0x8a],
+            [0x08, 0x0a, 0x0d, 0xd8],
+            [0x46, 0x4e, 0x58, 0x70],
+            [0xc8, 0xa8, 0x3a, 0xd0], // Subtle olive-yellow ordnance band/accents
+        )
+    } else {
+        (
+            [0x1e, 0x26, 0x2e, 0xd4], // Matte dark-slate US Navy tactical stencil
+            [0x32, 0x3c, 0x46, 0x98],
+            [0x24, 0x2d, 0x36, 0xb2],
+            [0xf0, 0xf4, 0xf8, 0x62],
+            [0xe6, 0xb2, 0x28, 0xd8], // Ordnance yellow caution marks
+        )
+    };
+
+    // UV.x = (local_x + 2.75) / 5.75 -> x_px = 0 at tail (-2.75), 2048 at nose (+3.00)
+    let x_of = |body_x: f32| -> i32 { (((body_x + 2.75) / 5.75) * W as f32).round() as i32 };
+
+    // 1. Circumferential modular section seams & micro-rivet rows
+    for bx in [-2.35f32, -1.55, -1.14, -0.30, 0.36, 1.05, 1.62, 2.12] {
+        let sx = x_of(bx);
+        fill_rect(&mut buf, sx, 0, 3, H as i32, seam_dark);
+        fill_rect(&mut buf, sx + 3, 0, 2, H as i32, seam_hi);
+        let mut y = 4;
+        while y < H as i32 {
+            fill_rect(&mut buf, sx - 6, y, 2, 2, subtle);
+            fill_rect(&mut buf, sx + 7, y, 2, 2, subtle);
+            y += 14;
+        }
+    }
+
+    // 2. Longitudinal dorsal & lateral fastener seams (visible along top spine in US Navy photo)
+    for y_row in [128i32, 384] {
+        fill_rect(&mut buf, x_of(-2.20), y_row - 1, x_of(2.05) - x_of(-2.20), 2, seam_dark);
+        let mut x = x_of(-2.15);
+        while x < x_of(2.00) {
+            fill_rect(&mut buf, x, y_row - 6, 2, 2, subtle);
+            fill_rect(&mut buf, x, y_row + 5, 2, 2, subtle);
+            x += 18;
+        }
+    }
+
+    // 3. Thin dark demarcation rings bordering the yellow HE warhead band (+1.44..+1.52)
+    fill_rect(&mut buf, x_of(1.522), 0, 4, H as i32, seam_dark);
+    fill_rect(&mut buf, x_of(1.434), 0, 4, H as i32, seam_dark);
+
+    // On Stealth Black MST: add thin olive-yellow circumferential handling band mid-aft
+    if stealth_black {
+        fill_rect(&mut buf, x_of(-1.32), 0, 14, H as i32, accent);
+        fill_rect(&mut buf, x_of(-1.33), 0, 3, H as i32, seam_dark);
+        fill_rect(&mut buf, x_of(-1.28), 0, 3, H as i32, seam_dark);
+    }
+
+    // 4. Side-facing stencils & inspection panels on starboard (y=256) and port (y=476)
+    // With flip-Y at the end: v=0.50 (y=256) is starboard (+Y), v=0.0/1.0 is port (-Y), v=0.75 (y=384) is dorsal (+Z), v=0.25 (y=128) is ventral (-Z).
+    for &yc in &[256i32, 476] {
+
+        // Forward US NAVY stencil (warhead / mid-fwd body)
+        draw_bitmap_text(&mut buf, x_of(0.58), yc - 14, "U.S. NAVY", 4, ink, &fill_rect);
+        // Model designation block
+        let desig = if stealth_black { "BGM-109E MST" } else { "BGM-109E BLK V" };
+        draw_bitmap_text(&mut buf, x_of(0.58), yc + 18, desig, 2, subtle, &fill_rect);
+
+        // Avionics / warhead access hatch outline with corner fasteners
+        let hx = x_of(1.12);
+        stroke_rect(&mut buf, hx, yc - 24, 96, 48, 2, subtle);
+        for fx in [hx + 6, hx + 86] {
+            for fy in [yc - 18, yc + 14] {
+                fill_rect(&mut buf, fx, fy, 4, 4, ink);
+            }
+        }
+
+        // Aft propulsion inspection hatch + DANGER EXHAUST warning block
+        let ax = x_of(-1.82);
+        stroke_rect(&mut buf, ax, yc - 22, 118, 44, 2, subtle);
+        fill_rect(&mut buf, ax + 10, yc - 12, 10, 24, accent);
+        draw_bitmap_text(&mut buf, ax + 28, yc - 8, "EXHAUST", 2, subtle, &fill_rect);
+
+        // Lifting station index ticks & small LIFT placard
+        for lx in [x_of(0.92), x_of(-0.94)] {
+            fill_rect(&mut buf, lx - 2, yc - 34, 4, 16, accent);
+            fill_rect(&mut buf, lx - 10, yc - 26, 20, 3, ink);
+        }
+
+        // Tailcone warning bar near fin actuator zone
+        fill_rect(&mut buf, x_of(-2.22), yc - 18, 8, 36, accent);
+    }
+
+    // 5. Dorsal "NO STEP" stencils along upper spine (y = 384 -> dorsal +Z after flip)
+    for bx in [0.65f32, -0.58] {
+        let sx = x_of(bx);
+        stroke_rect(&mut buf, sx - 6, 372, 114, 24, 2, subtle);
+        draw_bitmap_text(&mut buf, sx, 377, "NO STEP", 2, ink, &fill_rect);
+    }
+
+    // Flip Y to match cylindrical atan2 orientation
+    let row_bytes = W * 4;
+    for r in 0..H / 2 {
+        let a = r * row_bytes;
+        let b = (H - 1 - r) * row_bytes;
+        for i in 0..row_bytes {
+            buf.swap(a + i, b + i);
+        }
+    }
+    buf
+}
+
+fn draw_bitmap_text<F>(buf: &mut [u8], mut x: i32, y: i32, text: &str, scale: i32, col: [u8; 4], fill_rect: &F)
+where
+    F: Fn(&mut [u8], i32, i32, i32, i32, [u8; 4]),
+{
+    for ch in text.chars() {
+        let rows: [u8; 7] = match ch {
+            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+            'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+            'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+            '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b10001, 0b01110],
+            _ => [0; 7],
+        };
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    fill_rect(buf, x + rx * scale, y + (ry as i32) * scale, scale, scale, col);
+                }
+            }
+        }
+        x += 6 * scale;
+    }
 }
