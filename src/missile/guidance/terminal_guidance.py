@@ -46,10 +46,30 @@ class TerminalCommand:
     accel_climb: float
     target_spd: float
 
+@dataclass
+class TerminalGuidanceSpecs:
+    """
+    TODO
+    """
+    kp: float = 0.5
+    ki: float = 0.05
+    kd: float = 0.01
+    alpha_limit: float = math.radians(12.0)
+    horizontal_nav_ratio: float=2.0
+    impact_angle_deg: float
+    approach_azimuth_rad: float
+    terminal_dist_size_factor: float = 3.0
+    t_go_min: float = 0.30
+    
+
+    
+    
+
 
 class TerminalGuidance:
     def __init__(
             self,
+            specs: TerminalGuidanceSpecs,
             profile: MissileProfile,
             target: TargetGeometry,
             impact_angle_deg: float,
@@ -61,7 +81,9 @@ class TerminalGuidance:
         self.profile = profile
         self.target = target
 
+        self.pitch_pid = PIDController(
 
+        )
 
         # clamping impact angle in range of min to max
         sign = -1.0 if impact_angle_deg <= 0 else 1.0

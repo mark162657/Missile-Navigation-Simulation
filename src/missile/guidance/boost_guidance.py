@@ -78,7 +78,7 @@ class BoostGuidanceSpecs:
     # attack alpha, bounded to the thesis TVC deflection limit (Eq 5.35).
     kp: float = 0.5
     ki: float = 0.05
-    kd: float = 0.0
+    kd: float = 0.01
     alpha_limit: float = math.radians(12.0)
 
 
