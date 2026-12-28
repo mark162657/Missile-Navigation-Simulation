@@ -49,3 +49,4 @@ data/dem/cache
 tests/results
 tests/navigation
 
+data/dem/merged_dem_sib_N54_N59_E090_E100.tif.aux.xml
