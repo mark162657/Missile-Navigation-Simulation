@@ -330,6 +330,18 @@ pub struct NavFlags {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PidSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub err_unit: String,
     pub kp: f64,
     pub ki: f64,
     pub kd: f64,
@@ -346,6 +358,10 @@ pub struct PidSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ControlTelemetry {
     #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub guidance_law: String,
+    #[serde(default)]
     pub throttle: f64,
     #[serde(default)]
     pub accel_turn: f64,
@@ -356,6 +372,8 @@ pub struct ControlTelemetry {
     pub target_alt: Option<f64>,
     pub target_spd: Option<f64>,
     pub vs_cmd: Option<f64>,
+    #[serde(default)]
+    pub pids: Vec<PidSnapshot>,
     pub alt_pid: Option<PidSnapshot>,
     pub spd_pid: Option<PidSnapshot>,
 }

@@ -764,8 +764,18 @@ body.is-resizing-row, body.is-resizing-row * { cursor: row-resize !important; us
 .mon-details__summary::-webkit-details-marker { display: none; }
 .mon-details__summary:hover { color: var(--ink); }
 .mon-details__summary .mi { font-size: 16px; color: var(--ink-3); transition: transform 0.15s ease; }
+.mon-details__meta { margin-left: auto; font-size: 11px; color: var(--ink-3); white-space: nowrap; }
 .mon-details[open] > .mon-details__summary .mi { transform: rotate(90deg); }
 .mon-details__body { padding: 4px 10px 10px; border-top: 1px solid var(--line); }
+.mon-pid-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0 4px; }
+.mon-pid-head[hidden] { display: none; }
+.mon-phase-badge {
+  font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: var(--r-full);
+  background: var(--surface-3); color: var(--ink-2); border: 1px solid var(--line-2);
+}
+.mon-phase-badge[data-stage="BOOST"] { color: var(--c-boost); border-color: color-mix(in srgb, var(--c-boost) 45%, transparent); }
+.mon-phase-badge[data-stage="CRUISE"] { color: var(--c-actual); border-color: color-mix(in srgb, var(--c-actual) 45%, transparent); }
+.mon-phase-badge[data-stage="TERMINAL"] { color: var(--c-terminal); border-color: color-mix(in srgb, var(--c-terminal) 45%, transparent); }
 .mon-sublabel { font-family: var(--font-sans); font-size: 11px; font-weight: 600; color: var(--ink-faint); margin: 8px 0 3px; }
 .mon-sublabel:first-child { margin-top: 4px; }
 

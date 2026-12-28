@@ -7,9 +7,9 @@ const STAGES = ["PRE_LAUNCHED", "BOOST", "CRUISE", "TERMINAL", "IMPACT"];
 const STAGE_LABEL = { PRE_LAUNCHED: "Pre-launch", BOOST: "Boost", CRUISE: "Cruise", TERMINAL: "Terminal", IMPACT: "Impact" };
 const STAGE_SUB = {
   PRE_LAUNCHED: "Awaiting ignition",
-  BOOST: "Solid booster · open-loop pitch program",
-  CRUISE: "Midcourse · path-following guidance",
-  TERMINAL: "Terminal guidance · impact-angle control",
+  BOOST: "Solid booster · closed-loop pitch-over PID",
+  CRUISE: "Midcourse · L1 path follower & autopilot PID",
+  TERMINAL: "Terminal · impact-angle optimal & PN trim PID",
   IMPACT: "Flight terminated",
 };
 

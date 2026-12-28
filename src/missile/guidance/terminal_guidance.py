@@ -51,19 +51,23 @@ class TerminalGuidanceSpecs:
     """
     
     """
-    kp: float = 0.5
-    ki: float = 5.0
-    kd: float = 0.3
+
 
     impact_angle_deg: float
     approach_azimuth_rad: float
     terminal_dist_size_factor: float = 3.0
-    t_go_min: float = 0.30,
+    t_go_min: float = 0.30
     horizontal_nav_ratio: float = 2.0
-    kp_turn: float = 0.0
+    terminal_speed_factor: float = 1.0
+    kp_turn: float = 0.5
     ki_turn: float = 5.0
     kd_turn: float = 0.0
     trim_limit_frac: float = 0.25
+
+    kp_climb: float = 0.5
+    ki_climb: float = 5.0
+    kd_climb: float = 0.3
+
 
 
 class TerminalGuidance:
@@ -72,7 +76,6 @@ class TerminalGuidance:
             specs: TerminalGuidanceSpecs,
             profile: MissileProfile,
             target: TargetGeometry,
-            horizontal_nav_ratio:float=2.0
     ):
         self.specs = specs
         self.profile = profile
@@ -81,13 +84,18 @@ class TerminalGuidance:
         self.accel_max = self.profile.get_max_lateral_acceleration()
         trim_lim = self.accel_max * specs.trim_limit_frac
 
-        self.pitch_pid = PIDController(
-
-        )
         self.turn_pid = PIDController(
             kp=specs.kp_turn,
             ki=specs.ki_turn,
             kd=specs.kd_turn,
+            out_max=trim_lim,
+            out_min=-trim_lim,
+        )
+
+        self.climb_pid = PIDController(
+            kp=specs.kp_climb,
+            ki=specs.ki_climb,
+            kd=specs.kd_climb,
             out_max=trim_lim,
             out_min=-trim_lim,
         )
@@ -106,7 +114,7 @@ class TerminalGuidance:
         self.h_nav_ratio = specs.horizontal_nav_ratio
 
     def reset(self) -> None:
-        self.pitch_pid.reset()
+        self.climb_pid.reset()
         self.turn_pid.reset()
 
     def terminal_init_range(self) -> float:
@@ -144,16 +152,19 @@ class TerminalGuidance:
             v_inst=speed,
             t_go=t_go,
             los=los,
-            theta_m=theta_m
+            theta_m=theta_m,
+            dt=dt,
         )
 
         # horizontal acceleration command
         accel_turn = self.proportional_navigation(state, dt)
 
+        target_spd = self.profile.basic.cruise_speed_ms * self.specs.terminal_speed_factor
+
         return TerminalCommand(
             accel_turn=accel_turn,
             accel_climb=accel_climb,
-            target_spd=speed
+            target_spd=target_spd
         )
 
 
@@ -195,7 +206,7 @@ class TerminalGuidance:
         return max(r/v_mean, self.t_go_min)
 
     # -- Vertical Guidance --
-    def _accel_climb(self, v_inst: float, t_go: float, los: float, theta_m: float):
+    def _accel_climb(self, v_inst: float, t_go: float, los: float, theta_m: float, dt: float) -> float:
         """
         The main formula for acceleration command for terminal guidance.
         Eq.26: Accel_cmd = Vm/t_go[-6theta(t) + 4theta_m(t) + 2theta_mf].
@@ -205,13 +216,17 @@ class TerminalGuidance:
             t_go: time to go (from _time_to_go)
             los: line-of-sight angle to target (theta)
             theta_m: flight path angle (from state)
+            dt: timestep in seconds
         """
         theta = los
         a_n = (v_inst / t_go) * (-6 * theta + 4 * theta_m + 2 * self.theta_mf)
-        a_n = float(np.clip(a_n, -self.accel_max, self.accel_max))
 
-   
-        return -a_n + _G * math.cos(theta_m)
+        gamma_ref = 1.5 * theta - 0.5 * self.theta_mf
+        gamma_err = gamma_ref - theta_m
+        a_trim = self.climb_pid.update(gamma_err, theta_m, dt)
+
+        a_vert = float(np.clip(-a_n + a_trim, -self.accel_max, self.accel_max))
+        return a_vert + _G * math.cos(theta_m)
 
     # -- Horizontal Guidance ---
 

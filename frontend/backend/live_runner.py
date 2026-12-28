@@ -71,15 +71,35 @@ def _import_simulation():
 MAX_FLIGHT_TIME_S = 7200.0  # 2 hr hard ceiling (matches SimulationConfig default)
 
 
-def _pid_dict(pid) -> dict:
+def _pid_dict(
+    pid,
+    *,
+    pid_id: str = "",
+    name: str = "",
+    subtitle: str = "",
+    phase: str = "",
+    unit: str = "",
+    err_unit: str = "",
+) -> dict:
     """Snapshot a PIDController's gains + last-tick components for the UI."""
-    return {
+    d = {
         "kp": pid.Kp, "ki": pid.Ki, "kd": pid.Kd,
         "p": pid.last_p, "i": pid.last_i, "d": pid.last_d,
         "out": pid.last_output, "error": pid.last_error,
         "integral": pid.integral,
         "out_min": pid.out_min, "out_max": pid.out_max,
     }
+    if pid_id:
+        d["id"] = pid_id
+    if name:
+        d["name"] = name
+    if subtitle:
+        d["subtitle"] = subtitle
+    if phase:
+        d["phase"] = phase
+    d["unit"] = unit
+    d["err_unit"] = err_unit
+    return d
 
 
 def _live_telemetry(sim, state) -> dict:
@@ -91,7 +111,12 @@ def _live_telemetry(sim, state) -> dict:
     """
     out: dict = {}
 
+    stage = state.missile_stage.name
+    seq = getattr(sim, "sequencer", None)
+    bg = getattr(seq, "boost_guidance", None) if seq is not None else None
     fc = getattr(sim, "flight_computer", None)
+    ap = getattr(fc, "autopilot", None) if fc is not None else None
+    term = getattr(fc, "terminal", None) if fc is not None else None
     ctrl = getattr(sim, "_last_control", None)
 
     control: dict = {}
@@ -99,15 +124,111 @@ def _live_telemetry(sim, state) -> dict:
         control["throttle"] = float(ctrl.throttle)
         control["accel_turn"] = float(ctrl.accel_turn)
         control["accel_climb"] = float(ctrl.accel_climb)
-    if fc is not None:
-        control["terminal"] = bool(fc.terminal_latched)
-        ap = getattr(fc, "autopilot", None)
+
+    terminal_latched = bool(fc.terminal_latched) if fc is not None else False
+    control["terminal"] = terminal_latched
+
+    # Resolve the active controller phase so the UI always displays the
+    # exact PIDs running in the current flight regime (BOOST / CRUISE / TERMINAL).
+    if stage == "BOOST" or (stage == "IMPACT" and seq is not None and seq.is_boosting):
+        phase = "BOOST"
+    elif stage == "TERMINAL" or terminal_latched:
+        phase = "TERMINAL"
+    elif stage in ("CRUISE", "IMPACT"):
+        phase = "CRUISE"
+    else:
+        phase = "PRE_LAUNCHED"
+
+    pids: list[dict] = []
+    if phase == "BOOST":
+        guidance_law = "Boost Pitch-Over + Pure Pursuit"
+        if bg is not None and getattr(bg, "pitch_pid", None) is not None:
+            pitch_d = _pid_dict(
+                bg.pitch_pid,
+                pid_id="boost_pitch",
+                name="Boost Pitch-Over PID",
+                subtitle="FPA → AoA (TVC)",
+                phase="BOOST",
+                unit="rad",
+                err_unit="rad",
+            )
+            control["boost_pitch_pid"] = pitch_d
+            pids.append(pitch_d)
+    elif phase == "CRUISE":
+        guidance_law = "L1 Path Follower + AutoPilot"
         if ap is not None:
             control["target_alt"] = float(ap.last_target_alt)
             control["target_spd"] = float(ap.last_target_spd)
             control["vs_cmd"] = float(ap.last_vs_cmd)
-            control["alt_pid"] = _pid_dict(ap.vs_pid)
-            control["spd_pid"] = _pid_dict(ap.spd_pid)
+            alt_d = _pid_dict(
+                ap.vs_pid,
+                pid_id="cruise_vs",
+                name="Cruise Altitude PID",
+                subtitle="Vertical-Speed Hold",
+                phase="CRUISE",
+                unit="m/s²",
+                err_unit="m/s",
+            )
+            spd_d = _pid_dict(
+                ap.spd_pid,
+                pid_id="cruise_spd",
+                name="Cruise Speed PID",
+                subtitle="Throttle Hold",
+                phase="CRUISE",
+                unit="",
+                err_unit="m/s",
+            )
+            control["alt_pid"] = alt_d
+            control["spd_pid"] = spd_d
+            pids.extend([alt_d, spd_d])
+    elif phase == "TERMINAL":
+        guidance_law = "Impact-Angle Optimal + PN"
+        if term is not None:
+            if getattr(term, "turn_pid", None) is not None:
+                turn_d = _pid_dict(
+                    term.turn_pid,
+                    pid_id="term_turn",
+                    name="Terminal Lateral PID",
+                    subtitle="PN Heading Trim",
+                    phase="TERMINAL",
+                    unit="m/s²",
+                    err_unit="rad",
+                )
+                control["turn_pid"] = turn_d
+                pids.append(turn_d)
+            if getattr(term, "climb_pid", None) is not None:
+                climb_d = _pid_dict(
+                    term.climb_pid,
+                    pid_id="term_climb",
+                    name="Terminal Vertical PID",
+                    subtitle="Impact-Angle Trim",
+                    phase="TERMINAL",
+                    unit="m/s²",
+                    err_unit="rad",
+                )
+                control["climb_pid"] = climb_d
+                pids.append(climb_d)
+            control["target_spd"] = float(
+                term.profile.basic.cruise_speed_ms * term.specs.terminal_speed_factor
+            )
+        if ap is not None:
+            spd_d = _pid_dict(
+                ap.spd_pid,
+                pid_id="term_spd",
+                name="Terminal Speed PID",
+                subtitle="Throttle Hold",
+                phase="TERMINAL",
+                unit="",
+                err_unit="m/s",
+            )
+            control["spd_pid"] = spd_d
+            pids.append(spd_d)
+    else:
+        guidance_law = "Pre-Launch Standby"
+
+    control["phase"] = phase
+    control["guidance_law"] = guidance_law
+    control["pids"] = pids
     if control:
         out["ctrl"] = control
 

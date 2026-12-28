@@ -333,19 +333,25 @@ export class MissionScreen {
       r[key] = { valEl, fillEl, min, max, digits, signed };
       return node;
     };
-    const mkDetails = (title, body, open = false) => {
+    const mkDetails = (title, body, open = false, metaEl = null) => {
       const d = el("details", { class: "mon-details" });
       if (open) d.setAttribute("open", "");
+      const titleEl = el("span", { text: title });
+      const sumChildren = [el("span", { class: "mi", text: "chevron_right" }), titleEl];
+      if (metaEl) sumChildren.push(metaEl);
       d.append(
-        el("summary", { class: "mon-details__summary" }, [
-          el("span", { class: "mi", text: "chevron_right" }),
-          el("span", { text: title }),
-        ]),
+        el("summary", { class: "mon-details__summary" }, sumChildren),
         el("div", { class: "mon-details__body" }, body),
       );
+      d._titleEl = titleEl;
       return d;
     };
-    const mkPid = (prefix, title) => {
+    this._pidBoxes = new Map();
+    this._ensurePidBox = (id, title) => {
+      let box = this._pidBoxes.get(id);
+      if (box) return box;
+      const prefix = `pid_${id}`;
+      const metaEl = el("span", { class: "mon-details__meta mono", text: "" });
       const d = mkDetails(title, [
         mkKv(`${prefix}_gains`, "Gains Kp · Ki · Kd"),
         mkBar(`${prefix}_p`, "P term", -1, 1, 3),
@@ -355,9 +361,11 @@ export class MissionScreen {
         mkKv(`${prefix}_err`, "Error"),
         mkKv(`${prefix}_int`, "Integrator"),
         mkKv(`${prefix}_lim`, "Output limits"),
-      ], false);
-      r[`${prefix}_box`] = d;
-      return d;
+      ], true, metaEl);
+      box = { el: d, prefix, metaEl, titleEl: d._titleEl };
+      this._pidBoxes.set(id, box);
+      r.pid_list.append(d);
+      return box;
     };
 
     // Navigation panel
@@ -417,34 +425,47 @@ export class MissionScreen {
     ]);
 
     // Controls panel
+    r.c_talt_row = mkKv("c_talt", "Target altitude");
+    r.c_tspd_row = mkKv("c_tspd", "Target speed");
+    r.c_vscmd_row = mkKv("c_vscmd", "Vertical-speed command");
+    r.ctrl_boost_box = el("div", { hidden: true }, [
+      sectionTitle("Boost actuation"),
+      mkKv("c_boost_prop", "Propulsion"),
+    ]);
     r.ctrl_cmd_box = el("div", {}, [
-      sectionTitle("Command outputs"),
+      sectionTitle("Autopilot commands"),
       mkBar("c_thr", "Throttle", 0, 1, 2),
       mkBar("c_turn", "Turn accel", -50, 50, 2),
       mkBar("c_climb", "Climb accel", -50, 50, 2),
-      mkKv("c_talt", "Target altitude"),
-      mkKv("c_tspd", "Target speed"),
-      mkKv("c_vscmd", "Vertical-speed command"),
+      r.c_talt_row,
+      r.c_tspd_row,
+      r.c_vscmd_row,
     ]);
+    r.pid_phase_badge = el("span", { class: "mon-phase-badge mono", text: "—" });
+    r.pid_head = el("div", { class: "mon-pid-head", hidden: true }, [
+      el("span", { class: "label", text: "Active PID controllers" }),
+      r.pid_phase_badge,
+    ]);
+    r.pid_list = el("div", {});
     r.ctrl_note = el("p", { class: "hint", style: { marginTop: "8px" }, text: "Autopilot / PID output is available on the live simulation stream." });
 
     const ctrlPane = el("div", { hidden: true }, [
       sectionTitle("Guidance state"),
       mkKv("g_stage", "Flight stage"),
-      mkKv("g_mode", "Guidance mode"),
-      mkKv("g_term", "Terminal latched"),
+      mkKv("g_law", "Guidance law"),
       mkKv("g_yaw", "Heading (yaw)"),
       mkKv("g_fpa", "Flight-path angle"),
       mkKv("g_pitch", "Pitch"),
       mkKv("g_roll", "Roll"),
+      r.ctrl_boost_box,
       r.ctrl_cmd_box,
+      r.pid_head,
+      r.pid_list,
       sectionTitle("Velocity vector (ENU)"),
       mkKv("v_e", "East"),
       mkKv("v_n", "North"),
       mkKv("v_u", "Vertical"),
       mkKv("v_gs", "Ground speed"),
-      mkPid("altpid", "Altitude PID · vertical-speed hold"),
-      mkPid("spdpid", "Speed PID · throttle"),
       r.ctrl_note,
     ]);
 
@@ -562,44 +583,79 @@ export class MissionScreen {
 
     // Controls values
     const c = f.ctrl;
-    setKv("g_stage", f.stage);
-    setKv("g_mode", c ? (c.terminal ? "TERMINAL" : "CRUISE") : "—", c && c.terminal ? "warn" : "");
-    setKv("g_term", c ? (c.terminal ? "YES" : "no") : "—", c && c.terminal ? "warn" : "");
+    const ctrlPhase = c?.phase || f.stage;
+    const defaultLaw = {
+      BOOST: "Boost Pitch-Over + Pure Pursuit",
+      CRUISE: "L1 Path Follower + AutoPilot",
+      TERMINAL: "Impact-Angle Optimal + PN",
+    }[ctrlPhase] || "—";
+    const phaseTone = ctrlPhase === "TERMINAL" ? "warn" : ctrlPhase === "CRUISE" ? "ok" : "";
+
+    setKv("g_stage", f.stage, f.stage === "TERMINAL" ? "warn" : f.stage === "CRUISE" ? "ok" : "");
+    setKv("g_law", c?.guidance_law || defaultLaw, phaseTone);
     setKv("g_yaw", `${nf(f.att.yaw, 1)}°`);
     setKv("g_fpa", `${nf(f.att.fpa, 2)}°`);
     setKv("g_pitch", `${nf(f.att.pitch, 2)}°`);
     setKv("g_roll", `${nf(f.att.roll, 2)}°`);
 
-    r.ctrl_cmd_box.hidden = !c;
+    const isBoost = !!c && ctrlPhase === "BOOST";
+    r.ctrl_boost_box.hidden = !isBoost;
+    r.ctrl_cmd_box.hidden = !c || isBoost;
     r.ctrl_note.hidden = !!c;
-    if (c) {
+    if (isBoost) {
+      setKv("c_boost_prop", "Solid Booster · Full Thrust (TVC)");
+    } else if (c) {
       setBar("c_thr", c.throttle ?? 0);
       setBar("c_turn", c.accel_turn ?? 0);
       setBar("c_climb", c.accel_climb ?? 0);
-      setKv("c_talt", c.target_alt != null ? `${nf(c.target_alt)} m` : "—");
-      setKv("c_tspd", c.target_spd != null ? `${nf(c.target_spd)} m/s` : "—");
-      setKv("c_vscmd", c.vs_cmd != null ? `${nf(c.vs_cmd, 1)} m/s` : "—");
+      r.c_talt_row.hidden = c.target_alt == null;
+      r.c_tspd_row.hidden = c.target_spd == null;
+      r.c_vscmd_row.hidden = c.vs_cmd == null;
+      if (c.target_alt != null) setKv("c_talt", `${nf(c.target_alt)} m`);
+      if (c.target_spd != null) setKv("c_tspd", `${nf(c.target_spd)} m/s`);
+      if (c.vs_cmd != null) setKv("c_vscmd", `${nf(c.vs_cmd, 1)} m/s`);
     }
     setKv("v_e", `${nf(f.vel.east, 1)} m/s`);
     setKv("v_n", `${nf(f.vel.north, 1)} m/s`);
     setKv("v_u", `${nf(f.vel.up, 1)} m/s`, f.vel.up < -5 ? "warn" : "");
     setKv("v_gs", `${nf(f.vel.ground_speed, 1)} m/s`);
 
-    const patchPid = (prefix, p, unit) => {
-      r[`${prefix}_box`].hidden = !p;
-      if (!p) return;
-      const u = unit ? ` ${unit}` : "";
+    // Phase-correlated active PIDs (switches automatically BOOST -> CRUISE -> TERMINAL)
+    let activePids = Array.isArray(c?.pids) ? c.pids : [];
+    if (!activePids.length && c) {
+      if (c.alt_pid) activePids.push({ id: "cruise_vs", name: "Cruise Altitude PID", subtitle: "Vertical-Speed Hold", unit: "m/s²", err_unit: "m/s", ...c.alt_pid });
+      if (c.spd_pid) activePids.push({ id: "cruise_spd", name: "Cruise Speed PID", subtitle: "Throttle Hold", unit: "", err_unit: "m/s", ...c.spd_pid });
+    }
+    r.pid_head.hidden = activePids.length === 0;
+    if (activePids.length > 0) {
+      r.pid_phase_badge.textContent = ctrlPhase;
+      r.pid_phase_badge.dataset.stage = ctrlPhase;
+    }
+    const activeIds = new Set();
+    for (let i = 0; i < activePids.length; i++) {
+      const p = activePids[i];
+      const id = p.id || `${ctrlPhase}_${i}`;
+      activeIds.add(id);
+      const title = p.subtitle ? `${p.name} · ${p.subtitle}` : (p.name || id);
+      const box = this._ensurePidBox(id, title);
+      box.el.hidden = false;
+      if (box.titleEl.textContent !== title) box.titleEl.textContent = title;
+      const u = p.unit ? ` ${p.unit}` : "";
+      const eu = p.err_unit ? ` ${p.err_unit}` : "";
+      box.metaEl.textContent = `${nf(p.out, 3)}${u}`;
+      const prefix = box.prefix;
       setKv(`${prefix}_gains`, `${nf(p.kp, 3)} · ${nf(p.ki, 3)} · ${nf(p.kd, 3)}`);
       setBar(`${prefix}_p`, p.p, "", p.out_min, p.out_max);
       setBar(`${prefix}_i`, p.i, "warn", p.out_min, p.out_max);
       setBar(`${prefix}_d`, p.d, "", p.out_min, p.out_max);
       setBar(`${prefix}_out`, p.out, "ok", p.out_min, p.out_max);
-      setKv(`${prefix}_err`, `${nf(p.error, 3)}${u}`);
+      setKv(`${prefix}_err`, `${nf(p.error, 3)}${eu}`);
       setKv(`${prefix}_int`, nf(p.integral, 3));
       setKv(`${prefix}_lim`, `${nf(p.out_min, 2)} … ${nf(p.out_max, 2)}${u}`);
-    };
-    patchPid("altpid", c?.alt_pid, "m/s²");
-    patchPid("spdpid", c?.spd_pid, "");
+    }
+    for (const [id, box] of this._pidBoxes) {
+      if (!activeIds.has(id)) box.el.hidden = true;
+    }
 
     // Weather values
     const w = this.wind || (this.app.store.plan && this.app.store.plan.config);

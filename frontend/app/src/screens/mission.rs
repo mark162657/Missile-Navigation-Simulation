@@ -526,28 +526,101 @@ impl MissionScreen {
             }
             MonitorTab::Controls => {
                 section_heading(ui, p, "Guidance & Attitude");
-                kv_row(ui, p, "Stage / Terminal", &format!("{} · {}", f.stage, f.ctrl.as_ref().map_or("—", |c| if c.terminal { "LATCHED" } else { "Cruise" })), None);
+                let ctrl_phase = f
+                    .ctrl
+                    .as_ref()
+                    .filter(|c| !c.phase.is_empty())
+                    .map(|c| c.phase.as_str())
+                    .unwrap_or(f.stage.as_str());
+                let guidance_law = f
+                    .ctrl
+                    .as_ref()
+                    .filter(|c| !c.guidance_law.is_empty())
+                    .map(|c| c.guidance_law.as_str())
+                    .unwrap_or_else(|| match ctrl_phase {
+                        "BOOST" => "Boost Pitch-Over + Pure Pursuit",
+                        "TERMINAL" => "Impact-Angle Optimal + PN",
+                        "CRUISE" => "L1 Path Follower + AutoPilot",
+                        _ => "—",
+                    });
+                kv_row(ui, p, "Flight Stage", &f.stage, Some(p.stage_color(&f.stage)));
+                kv_row(ui, p, "Guidance Law", guidance_law, Some(p.stage_color(ctrl_phase)));
                 kv_row(ui, p, "Heading / FPA", &format!("{:.1}°  ·  {:+.2}°", f.att.yaw, f.att.fpa), None);
                 kv_row(ui, p, "Pitch / Roll", &format!("{:+.2}°  ·  {:+.2}°", f.att.pitch, f.att.roll), None);
                 kv_row(ui, p, "Vel E · N · U", &format!("{:.1} · {:.1} · {:+.1} m/s", f.vel.east, f.vel.north, f.vel.up), None);
 
                 if let Some(c) = &f.ctrl {
-                    section_heading(ui, p, "Autopilot Commands");
-                    value_bar(ui, p, "Throttle", c.throttle, 0.0, 1.0, 2, p.accent);
-                    value_bar(ui, p, "Turn accel (m/s²)", c.accel_turn, -50.0, 50.0, 2, p.cruise);
-                    value_bar(ui, p, "Climb accel (m/s²)", c.accel_climb, -50.0, 50.0, 2, p.boost);
-                    if let (Some(ta), Some(ts)) = (c.target_alt, c.target_spd) {
-                        kv_row(ui, p, "Target Alt / Spd", &format!("{ta:.0} m · {ts:.1} m/s"), None);
+                    if ctrl_phase == "BOOST" {
+                        section_heading(ui, p, "Boost Actuation");
+                        kv_row(ui, p, "Propulsion", "Solid Booster · Full Thrust (TVC)", Some(p.boost));
+                    } else {
+                        section_heading(ui, p, "Autopilot Commands");
+                        value_bar(ui, p, "Throttle", c.throttle, 0.0, 1.0, 2, p.accent);
+                        value_bar(ui, p, "Turn accel (m/s²)", c.accel_turn, -50.0, 50.0, 2, p.cruise);
+                        value_bar(ui, p, "Climb accel (m/s²)", c.accel_climb, -50.0, 50.0, 2, p.boost);
+                        match (c.target_alt, c.target_spd) {
+                            (Some(ta), Some(ts)) => {
+                                kv_row(ui, p, "Target Alt / Spd", &format!("{ta:.0} m · {ts:.1} m/s"), None);
+                            }
+                            (None, Some(ts)) => {
+                                kv_row(ui, p, "Target Speed", &format!("{ts:.1} m/s"), None);
+                            }
+                            _ => {}
+                        }
+                        if let Some(vs) = c.vs_cmd {
+                            kv_row(ui, p, "V/S Command", &format!("{vs:+.1} m/s"), None);
+                        }
                     }
-                    if let Some(pid) = &c.alt_pid {
-                        egui::CollapsingHeader::new("Altitude PID · Vertical-Speed Hold").show(ui, |ui| {
-                            show_pid(ui, p, pid);
+
+                    // Phase-correlated active PID controllers
+                    if !c.pids.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Active PID Controllers")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(p.ink_muted),
+                            );
+                            let st_col = p.stage_color(ctrl_phase);
+                            status_pill(ui, ctrl_phase, st_col, st_col.gamma_multiply(0.18));
                         });
-                    }
-                    if let Some(pid) = &c.spd_pid {
-                        egui::CollapsingHeader::new("Speed PID · Throttle").show(ui, |ui| {
-                            show_pid(ui, p, pid);
-                        });
+                        for (idx, pid) in c.pids.iter().enumerate() {
+                            let title = if pid.subtitle.is_empty() {
+                                pid.name.clone()
+                            } else {
+                                format!("{} · {}", pid.name, pid.subtitle)
+                            };
+                            let id_key = if pid.id.is_empty() {
+                                format!("pid_{ctrl_phase}_{idx}")
+                            } else {
+                                pid.id.clone()
+                            };
+                            egui::CollapsingHeader::new(title)
+                                .id_salt(("active_pid", id_key))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    show_pid(ui, p, pid);
+                                });
+                        }
+                    } else {
+                        // Legacy fallback if backend did not populate `pids`
+                        if let Some(pid) = &c.alt_pid {
+                            egui::CollapsingHeader::new("Cruise Altitude PID · Vertical-Speed Hold")
+                                .id_salt("legacy_alt_pid")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    show_pid(ui, p, pid);
+                                });
+                        }
+                        if let Some(pid) = &c.spd_pid {
+                            egui::CollapsingHeader::new("Cruise Speed PID · Throttle Hold")
+                                .id_salt("legacy_spd_pid")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    show_pid(ui, p, pid);
+                                });
+                        }
                     }
                 }
             }
@@ -580,12 +653,28 @@ impl MissionScreen {
 }
 
 fn show_pid(ui: &mut egui::Ui, p: &Palette, pid: &crate::models::PidSnapshot) {
+    let out_lbl = if pid.unit.is_empty() {
+        "Output".to_string()
+    } else {
+        format!("Output ({})", pid.unit)
+    };
+    let err_str = if pid.err_unit.is_empty() {
+        format!("{:+.3} · {:+.3}", pid.error, pid.integral)
+    } else {
+        format!("{:+.3} {} · {:+.3}", pid.error, pid.err_unit, pid.integral)
+    };
+    let lim_str = if pid.unit.is_empty() {
+        format!("{:.2} … {:.2}", pid.out_min, pid.out_max)
+    } else {
+        format!("{:.2} … {:.2} {}", pid.out_min, pid.out_max, pid.unit)
+    };
     kv_row(ui, p, "Kp · Ki · Kd", &format!("{:.3} · {:.3} · {:.3}", pid.kp, pid.ki, pid.kd), None);
     value_bar(ui, p, "P term", pid.p, pid.out_min, pid.out_max, 3, p.accent);
     value_bar(ui, p, "I term", pid.i, pid.out_min, pid.out_max, 3, p.warn);
     value_bar(ui, p, "D term", pid.d, pid.out_min, pid.out_max, 3, p.boost);
-    value_bar(ui, p, "Output", pid.out, pid.out_min, pid.out_max, 3, p.ok);
-    kv_row(ui, p, "Error / Integral", &format!("{:.3} · {:.3}", pid.error, pid.integral), None);
+    value_bar(ui, p, &out_lbl, pid.out, pid.out_min, pid.out_max, 3, p.ok);
+    kv_row(ui, p, "Error / Integral", &err_str, None);
+    kv_row(ui, p, "Output Limits", &lim_str, None);
 }
 
 fn mission_bounds(traj: &[[f64; 3]], start: [f64; 3], target: [f64; 3]) -> GeoBounds {
