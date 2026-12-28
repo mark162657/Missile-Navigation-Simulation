@@ -874,8 +874,8 @@ export class Viewer3D {
     const prev = this.frame;
     if (prev) {
       const dtArr = nowMs - this._lastFrameMs;
-      if (dtArr > 4 && dtArr < 500) {
-        this._frameIntervalMs = clamp(this._frameIntervalMs * 0.75 + dtArr * 0.25, 16, 350);
+      if (dtArr > 2 && dtArr < 1200) {
+        this._frameIntervalMs = clamp(this._frameIntervalMs * 0.75 + dtArr * 0.25, 4, 1000);
       }
     } else {
       this._frameIntervalMs = 100;
@@ -1318,7 +1318,7 @@ export class Viewer3D {
         if (dp > 8000) {
           this._vis = { ready: true, pos: [...st1.pos], f: [...st1.f], r: [...st1.r], u: [...st1.u], t: this.frame.t };
         } else {
-          const alpha = clamp((now - this._lastFrameMs) / Math.max(16, this._frameIntervalMs), 0, 1);
+          const alpha = clamp((now - this._lastFrameMs) / Math.max(4, this._frameIntervalMs), 0, 1);
           const angle = key => {
             const start = this._prevFrame.att[key] || 0;
             return start + alpha*wrapAng(((this.frame.att[key] || 0)-start)*DEG)/DEG;
@@ -1914,28 +1914,68 @@ export class Viewer3D {
       addRibbon(pts, () => distScale * 0.85, () => [colP[0], colP[1], colP[2], 0.82], false);
     }
 
-    // 2. Flown flight path (solid stage-colored glowing 3D ribbon)
-    if (this.showFlown && this.cameraMode !== "seeker" && this.path.length > 1) {
+    // 2. Flown flight path (smooth 60 FPS tip, constant arc-length fade, no 10 Hz overshoot)
+    if (this.showFlown && this.cameraMode !== "seeker" && this.path.length > 0) {
       const colBoost = hexToRgb01(cssVar("--c-boost"), [0.60, 0.45, 0.82]);
       const colCruise = hexToRgb01(cssVar("--c-actual"), [0.12, 0.72, 0.62]);
       const colTerm = hexToRgb01(cssVar("--c-terminal"), [0.90, 0.35, 0.32]);
       const colOf = (st) => st === "BOOST" ? colBoost : (st === "TERMINAL" || st === "IMPACT") ? colTerm : colCruise;
 
-      const stride = Math.max(1, Math.ceil(this.path.length / 600));
+      const interpLive = this._vis.ready && !!this._prevFrame && this.path.length >= 2;
+      const endIdx = interpLive ? this.path.length - 2 : this.path.length - 1;
+      const stride = Math.max(1, Math.ceil((endIdx + 1) / 600));
       const close = this._sm.dist < 950;
-      const opacity = close ? .34 : .92;
+      const opacity = close ? 0.44 : 0.92;
       const pts = [], cols = [];
-      for (let i = 0; i < this.path.length; i += stride) {
-        pts.push(this.path[i].p);
-        const rgb = colOf(this.path[i].stage);
-        cols.push([rgb[0], rgb[1], rgb[2], opacity]);
+      for (let i = 0; i <= endIdx; i++) {
+        if (i % stride === 0 || i + 24 >= endIdx || i === endIdx) {
+          pts.push(this.path[i].p);
+          const rgb = colOf(this.path[i].stage);
+          cols.push([rgb[0], rgb[1], rgb[2], opacity]);
+        }
       }
       if (this._vis.ready) {
-        pts.push(this._vis.pos);
-        const rgb = colOf(this.frame?.stage);
-        cols.push([rgb[0], rgb[1], rgb[2], close ? 0 : opacity]);
+        const tip = this._vis.pos;
+        const last = pts[pts.length - 1];
+        if (!last || len(sub(tip, last)) > 1e-2) {
+          pts.push(tip);
+          const rgb = colOf(this.frame?.stage);
+          cols.push([rgb[0], rgb[1], rgb[2], opacity]);
+        }
       }
-      addRibbon(pts, () => distScale * (close ? .36 : 1.15), (i) => cols[Math.min(i, cols.length - 1)], false);
+      if (pts.length >= 2) {
+        if (close) {
+          const fadeLen = clamp(this.modelScale * 2.2, 16, 56);
+          const last = pts.length - 1;
+          const tipRgb = cols[last];
+          cols[last][3] = 0;
+          let acc = 0;
+          for (let i = last; i >= 1; i--) {
+            const segLen = len(sub(pts[i], pts[i - 1]));
+            if (segLen < 1e-4) { cols[i - 1][3] = 0; continue; }
+            if (acc + segLen <= fadeLen) {
+              acc += segLen;
+              const t = clamp(acc / fadeLen, 0, 1);
+              cols[i - 1][3] *= t * t * (3 - 2 * t);
+            } else {
+              const frac = clamp((fadeLen - acc) / segLen, 0, 1);
+              const splitPt = lerp3(pts[i], pts[i - 1], frac);
+              const cA = i === last ? tipRgb : cols[i];
+              const cB = cols[i - 1];
+              const splitCol = [
+                cA[0] + (cB[0] - cA[0]) * frac,
+                cA[1] + (cB[1] - cA[1]) * frac,
+                cA[2] + (cB[2] - cA[2]) * frac,
+                cB[3],
+              ];
+              pts.splice(i, 0, splitPt);
+              cols.splice(i, 0, splitCol);
+              break;
+            }
+          }
+        }
+        addRibbon(pts, () => distScale * (close ? 0.38 : 1.15), (i) => cols[Math.min(i, cols.length - 1)], false);
+      }
     }
 
     // Anchor the newest segment to the interpolated model, even at low frame rates.

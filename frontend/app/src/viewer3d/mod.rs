@@ -278,6 +278,7 @@ pub struct Viewer3D {
     // Interpolated vehicle pose (scaled world Z)
     vis_ready: bool,
     vis_pos: Vec3,
+    vis_est_pos: Vec3,
     vis_f: Vec3,
     vis_r: Vec3,
     vis_u: Vec3,
@@ -364,6 +365,7 @@ impl Viewer3D {
             shake: 0.0,
             vis_ready: false,
             vis_pos: Vec3::ZERO,
+            vis_est_pos: Vec3::ZERO,
             vis_f: Vec3::Y,
             vis_r: Vec3::X,
             vis_u: Vec3::Z,
@@ -748,6 +750,7 @@ impl Viewer3D {
         self.contrail_l.clear();
         self.contrail_r.clear();
         self.vis_ready = false;
+        self.vis_est_pos = Vec3::ZERO;
         self.vis_t = 0.0;
         self.shake = 0.0;
         self.snap_cam = true;
@@ -765,8 +768,8 @@ impl Viewer3D {
         let prev = self.current_frame.clone();
         if prev.is_some() {
             let dt_arr = now.saturating_duration_since(self.last_frame_at).as_secs_f32();
-            if dt_arr > 0.004 && dt_arr < 0.5 {
-                self.frame_interval_s = (self.frame_interval_s * 0.75 + dt_arr * 0.25).clamp(0.016, 0.35);
+            if dt_arr > 0.002 && dt_arr < 1.2 {
+                self.frame_interval_s = (self.frame_interval_s * 0.75 + dt_arr * 0.25).clamp(0.004, 1.0);
             }
         } else {
             self.frame_interval_s = 0.10;
@@ -788,6 +791,11 @@ impl Viewer3D {
             self.snap_cam = true;
             self.vis_ready = true;
             self.vis_pos = pos;
+            let mut ep = self.scale_z(est);
+            if let Some(gz) = self.ground_z_scaled(ep.x, ep.y) {
+                ep.z = ep.z.max(gz + 10.0);
+            }
+            self.vis_est_pos = ep;
             self.vis_f = f;
             self.vis_r = r;
             self.vis_u = u;
@@ -871,6 +879,12 @@ impl Viewer3D {
             self.last_frame_at = Instant::now();
             self.vis_ready = true;
             self.vis_pos = pos;
+            let est_last = self.world_unscaled(last.est.lat, last.est.lon, last.est.alt);
+            let mut ep = self.scale_z(est_last);
+            if let Some(gz) = self.ground_z_scaled(ep.x, ep.y) {
+                ep.z = ep.z.max(gz + 10.0);
+            }
+            self.vis_est_pos = ep;
             self.vis_f = fv;
             self.vis_r = rv;
             self.vis_u = uv;
@@ -1254,10 +1268,20 @@ impl Viewer3D {
         if let Some(frame) = self.current_frame.clone() {
             let (pos1, f1, r1, u1) = self.vehicle_pose(&frame);
             let aft = if frame.stage == "BOOST" { -NOZZLE_X } else { -TAIL_X };
+            let lift_est = |s: &mut Self, lat: f64, lon: f64, alt: f64| -> Vec3 {
+                let raw_e = s.world_unscaled(lat, lon, alt);
+                let mut sp = s.scale_z(raw_e);
+                if let Some(gz) = s.ground_z_scaled(sp.x, sp.y) {
+                    sp.z = sp.z.max(gz + 10.0);
+                }
+                sp
+            };
+            let est1 = lift_est(self, frame.est.lat, frame.est.lon, frame.est.alt);
             if let Some(prev) = self.prev_frame.clone() {
                 if frame.stage == "IMPACT" {
                     self.vis_ready = true;
                     self.vis_pos = pos1;
+                    self.vis_est_pos = est1;
                     self.vis_f = f1;
                     self.vis_r = r1;
                     self.vis_u = u1;
@@ -1268,7 +1292,7 @@ impl Viewer3D {
                         let alpha = (Instant::now()
                             .saturating_duration_since(self.last_frame_at)
                             .as_secs_f32()
-                            / self.frame_interval_s.max(0.016))
+                            / self.frame_interval_s.max(0.004))
                         .clamp(0.0, 1.0);
                         let lerp_deg = |a: f64, b: f64| -> f64 {
                             let d = wrap_ang(((b - a) as f32).to_radians()).to_degrees() as f64;
@@ -1279,8 +1303,14 @@ impl Viewer3D {
                             lerp_deg(prev.att.pitch, frame.att.pitch),
                             lerp_deg(prev.att.roll, frame.att.roll),
                         );
+                        let est0 = lift_est(self, prev.est.lat, prev.est.lon, prev.est.alt);
+                        let mut est_i = est0.lerp(est1, alpha);
+                        if let Some(gz) = self.ground_z_scaled(est_i.x, est_i.y) {
+                            est_i.z = est_i.z.max(gz + 10.0);
+                        }
                         self.vis_ready = true;
                         self.vis_pos = self.drawn_pos(pos0.lerp(pos1, alpha), fi, self.model_scale, aft);
+                        self.vis_est_pos = est_i;
                         self.vis_f = fi;
                         self.vis_r = ri;
                         self.vis_u = ui;
@@ -1288,6 +1318,7 @@ impl Viewer3D {
                     } else {
                         self.vis_ready = true;
                         self.vis_pos = pos1;
+                        self.vis_est_pos = est1;
                         self.vis_f = f1;
                         self.vis_r = r1;
                         self.vis_u = u1;
@@ -1297,6 +1328,7 @@ impl Viewer3D {
             } else {
                 self.vis_ready = true;
                 self.vis_pos = pos1;
+                self.vis_est_pos = est1;
                 self.vis_f = f1;
                 self.vis_r = r1;
                 self.vis_u = u1;
@@ -1779,15 +1811,23 @@ impl Viewer3D {
             push_ribbon(&mut ribbons, &lifted, eye, |_| dist_w * 0.85, |_| [0.34, 0.58, 0.97, 0.84], false);
         }
 
-        // 2. Flown stage-colored trajectory ribbon (softens in close Chase, hidden in Seeker FPV)
-        if self.show_flown && self.camera_mode != CameraMode::Seeker && self.path_nodes.len() > 1 {
-            let stride = (self.path_nodes.len() / 600).max(1);
-            let close = self.sm_dist < 950.0;
-            let opacity = if close { 0.34 } else { 0.92 };
+        let close = self.sm_dist < 950.0;
+        let interp_live = self.vis_ready && self.prev_frame.is_some();
+        let fade_len = if close { (self.model_scale * 2.2).clamp(16.0, 56.0) } else { 0.0 };
+
+        // 2. Flown stage-colored trajectory ribbon (smooth 60 FPS tip, no 10 Hz overshoot/stutter)
+        if self.show_flown && self.camera_mode != CameraMode::Seeker && !self.path_nodes.is_empty() {
+            let end_idx = if interp_live && self.path_nodes.len() >= 2 {
+                self.path_nodes.len() - 2
+            } else {
+                self.path_nodes.len() - 1
+            };
+            let stride = ((end_idx + 1) / 600).max(1);
+            let opacity = if close { 0.44 } else { 0.92 };
             let mut pts = Vec::new();
             let mut cols = Vec::new();
-            for (i, n) in self.path_nodes.iter().enumerate() {
-                if i % stride == 0 || i == self.path_nodes.len() - 1 {
+            for (i, n) in self.path_nodes[..=end_idx].iter().enumerate() {
+                if i % stride == 0 || i + 24 >= end_idx || i == end_idx {
                     let mut sp = self.scale_z(n.pos);
                     if let Some(gz) = self.ground_z_scaled(sp.x, sp.y) {
                         sp.z = sp.z.max(gz + 10.0);
@@ -1797,37 +1837,66 @@ impl Viewer3D {
                     cols.push([rgb[0], rgb[1], rgb[2], opacity]);
                 }
             }
-            if self.vis_ready {
+            if self.vis_ready
+                && pts.last().map_or(true, |&last| self.vis_pos.distance_squared(last) > 1e-4)
+            {
                 pts.push(self.vis_pos);
                 let rgb = stage_rgb(
                     self.current_frame.as_ref().map(|f| f.stage.as_str()).unwrap_or("CRUISE"),
                 );
-                cols.push([rgb[0], rgb[1], rgb[2], if close { 0.0 } else { opacity }]);
+                cols.push([rgb[0], rgb[1], rgb[2], opacity]);
             }
-            push_ribbon(
-                &mut ribbons,
-                &pts,
-                eye,
-                |_| dist_w * if close { 0.36 } else { 1.15 },
-                |i| cols[i.min(cols.len() - 1)],
-                false,
-            );
+            if pts.len() >= 2 {
+                apply_tip_fade(&mut pts, &mut cols, fade_len);
+                push_ribbon(
+                    &mut ribbons,
+                    &pts,
+                    eye,
+                    |_| dist_w * if close { 0.38 } else { 1.15 },
+                    |i| cols[i.min(cols.len() - 1)],
+                    false,
+                );
+            }
         }
 
-        // 3. EKF Estimated 3D track
-        if self.show_ekf && self.camera_mode != CameraMode::Seeker && self.est_pts.len() > 1 {
-            let stride = (self.est_pts.len() / 450).max(1);
+        // 3. EKF Estimated 3D track (amber/yellow — 60 FPS interpolated in lockstep with missile)
+        if self.show_ekf && self.camera_mode != CameraMode::Seeker && !self.est_pts.is_empty() {
+            let end_idx = if interp_live && self.est_pts.len() >= 2 {
+                self.est_pts.len() - 2
+            } else {
+                self.est_pts.len() - 1
+            };
+            let stride = ((end_idx + 1) / 450).max(1);
+            let opacity = if close { 0.52 } else { 0.78 };
             let mut pts = Vec::new();
-            for (i, &p) in self.est_pts.iter().enumerate() {
-                if i % stride == 0 || i == self.est_pts.len() - 1 {
+            let mut cols = Vec::new();
+            for (i, &p) in self.est_pts[..=end_idx].iter().enumerate() {
+                if i % stride == 0 || i + 24 >= end_idx || i == end_idx {
                     let mut sp = self.scale_z(p);
                     if let Some(gz) = self.ground_z_scaled(sp.x, sp.y) {
                         sp.z = sp.z.max(gz + 10.0);
                     }
                     pts.push(sp);
+                    cols.push([0.95, 0.72, 0.28, opacity]);
                 }
             }
-            push_ribbon(&mut ribbons, &pts, eye, |_| dist_w * 0.65, |_| [0.95, 0.72, 0.28, 0.78], false);
+            if self.vis_ready
+                && pts.last().map_or(true, |&last| self.vis_est_pos.distance_squared(last) > 1e-4)
+            {
+                pts.push(self.vis_est_pos);
+                cols.push([0.95, 0.72, 0.28, opacity]);
+            }
+            if pts.len() >= 2 {
+                apply_tip_fade(&mut pts, &mut cols, fade_len);
+                push_ribbon(
+                    &mut ribbons,
+                    &pts,
+                    eye,
+                    |_| dist_w * if close { 0.34 } else { 0.65 },
+                    |i| cols[i.min(cols.len() - 1)],
+                    false,
+                );
+            }
         }
 
         // 4. Secondary comparison flight track
@@ -3088,6 +3157,44 @@ fn stage_rgb(stage: &str) -> [f32; 3] {
         "BOOST" => [0.65, 0.48, 0.90],
         "TERMINAL" | "IMPACT" => [0.92, 0.37, 0.34],
         _ => [0.16, 0.76, 0.68],
+    }
+}
+
+/// Smoothly fades a trail's alpha over a constant arc-length `fade_len` behind its live tip,
+/// inserting an exact split vertex at `fade_len` so the fade front never pulses at 10 Hz.
+fn apply_tip_fade(pts: &mut Vec<Vec3>, cols: &mut Vec<[f32; 4]>, fade_len: f32) {
+    if fade_len <= 0.01 || pts.len() < 2 || pts.len() != cols.len() {
+        return;
+    }
+    let last = pts.len() - 1;
+    let tip_col = cols[last];
+    cols[last][3] = 0.0;
+    let mut acc = 0.0f32;
+    for i in (1..=last).rev() {
+        let seg_len = pts[i].distance(pts[i - 1]);
+        if seg_len < 1e-4 {
+            cols[i - 1][3] = 0.0;
+            continue;
+        }
+        if acc + seg_len <= fade_len {
+            acc += seg_len;
+            let t = (acc / fade_len).clamp(0.0, 1.0);
+            cols[i - 1][3] *= t * t * (3.0 - 2.0 * t);
+        } else {
+            let frac = ((fade_len - acc) / seg_len).clamp(0.0, 1.0);
+            let split_pt = pts[i].lerp(pts[i - 1], frac);
+            let c_a = if i == last { tip_col } else { cols[i] };
+            let c_b = cols[i - 1];
+            let split_col = [
+                c_a[0] + (c_b[0] - c_a[0]) * frac,
+                c_a[1] + (c_b[1] - c_a[1]) * frac,
+                c_a[2] + (c_b[2] - c_a[2]) * frac,
+                c_b[3],
+            ];
+            pts.insert(i, split_pt);
+            cols.insert(i, split_col);
+            break;
+        }
     }
 }
 

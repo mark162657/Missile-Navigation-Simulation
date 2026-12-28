@@ -1,46 +1,26 @@
 """
-sequencer.py -- flight-stage sequencer (vehicle configuration over time).
+sequencer.py -- flight-stage sequencer (launch rail, boost staging, wing
+deployment, and physical boost attitude envelope).
 
 WHAT IT DOES
-    Owns the missile's PHYSICAL staging, which is distinct from the guidance
-    "mode": which motor is firing, the current vehicle mass, and the discrete
-    events (booster burnout -> casing jettison -> turbofan takeover). It also
-    supplies the programmed pitch-over attitude during boost, because at low
-    boost speeds the airframe cannot pitch over aerodynamically -- a real
-    booster does it by thrust/attitude programming, not by angle of attack.
+    Owns the missile's PHYSICAL vehicle configuration over time:
+        1. Launch canister / rail geometry (constrains motion until rail exit).
+        2. Solid-rocket booster operation (thrust with altitude pressure gain,
+           propellant burn, casing jettison at burnout).
+        3. Post-separation wing & inlet deployment ramp (`wing_deploy: 0 -> 1`
+           over ~1.5 s after booster separation).
+        4. Closed-loop boost attitude guidance delegation (`BoostGuidance`),
+           with thrust-limited pitch-over sizing and physical aerodynamic AoA
+           limiting so the vehicle never violates structural q*alpha limits or
+           desynchronizes pitch wildly from flight-path angle.
 
-    Stage machine (uses the existing FlightStage enum from missile.state):
-        BOOST  --(booster burnt out)-->  CRUISE  (-> TERMINAL/IMPACT later)
+STAGE MACHINE (uses FlightStage from missile.state)
+    BOOST  --(booster burnt out)-->  CRUISE  (-> TERMINAL / IMPACT later)
 
-WHAT IT OUTPUTS (queried by dynamics.py each step)
-    - stage                 : current FlightStage
-    - booster_thrust()      : booster thrust this step, N (0 outside BOOST)
-    - attached_booster_mass(): casing + remaining propellant, kg (0 after sep)
-    - commanded_attitude(state, dt) : (roll, pitch, yaw) rad during BOOST, else
-                              None. Delegated to closed-loop BoostGuidance
-                              (missile.guidance.boost_guidance).
-    - advance(dt)           : burn propellant, step the schedule, and on burnout
-                              jettison the booster and switch to CRUISE.
-
-WHO CONSUMES IT
-    - dynamics.py : if a sequencer is attached, MissileDynamics queries it for
-                    the active thrust source, the vehicle mass, and (during
-                    boost) the commanded attitude -- then integrates the SAME
-                    equations of motion. No change to dynamics' public API.
-
-DESIGN NOTE -- two kinds of "stage"
-    This object handles the PHYSICAL stage (propulsion + mass). The guidance
-    layer (later) keeps its own notion of phase (BOOST/MIDCOURSE/TERMINAL) for
-    choosing guidance laws. They share the FlightStage enum and coincide at the
-    boost->cruise instant, but physics never needs to know about guidance.
-
-SIMPLIFICATIONS (kept deliberately light -- the project's focus is nav/guidance)
-    - Submarine launch abstracts the underwater/surface-breach phase: it simply
-      starts near-vertical at the launch altitude, like surface VLS.
-    - The pitch-over and heading are now closed-loop (see boost_guidance.py): an
-      altitude-scheduled flight-path-angle track plus pure-pursuit route capture.
-
-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+BACKWARDS COMPATIBILITY
+    Preserves `LaunchMode`, `FlightSequencer`, `stage`, `is_boosting`,
+    `booster`, `boost_guidance`, `booster_thrust()`, `attached_booster_mass()`,
+    `commanded_attitude(state, dt)`, and `advance(dt)`.
 """
 
 from __future__ import annotations
@@ -51,6 +31,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from simulation.physics.atmosphere import G0
 from simulation.physics.booster import SolidBooster
 from missile.state import FlightStage, MissileState
 from missile.guidance.boost_guidance import BoostGuidance, BoostGuidanceSpecs
@@ -61,18 +42,43 @@ if TYPE_CHECKING:
 
 
 class LaunchMode(Enum):
-    """How/where the missile is launched -- sets the initial boost attitude."""
-    GROUND = auto()        # TEL / ground launch: shallow climb
-    SURFACE_VLS = auto()   # ship vertical launch: near-vertical, pitch over
-    SUBMARINE = auto()     # sub launch: abstracted to near-vertical from surface
+    """How/where the missile is launched -- sets initial rail pitch & length."""
+    GROUND = auto()        # TEL / ground inclined launcher
+    SURFACE_VLS = auto()   # ship vertical launch canister
+    SUBMARINE = auto()     # submarine vertical capsule launch (above-surface)
 
 
-# Launch (initial) pitch angle by mode, radians.
+# Launch (initial rail) pitch angle by mode, radians.
 _LAUNCH_PITCH = {
     LaunchMode.GROUND: math.radians(45.0),
     LaunchMode.SURFACE_VLS: math.radians(88.0),
     LaunchMode.SUBMARINE: math.radians(88.0),
 }
+
+# Launch canister / rail guided travel length before free flight (m).
+_RAIL_LENGTH_M = {
+    LaunchMode.GROUND: 4.5,
+    LaunchMode.SURFACE_VLS: 6.0,
+    LaunchMode.SUBMARINE: 6.0,
+}
+
+# Wing & ventral inlet-scoop unfolding duration after booster separation (s).
+# Real torsion-spring folding wings unlock on shroud release and lock in ~1.2 s.
+_WING_DEPLOY_TIME_S = 1.2
+
+# Physical boost AoA limits:
+# - Pitch-over (nose below velocity): allows realistic ~10.5 deg TVC pitch-over
+#   at low dynamic pressure after vertical VLS exit so booster impulse builds
+#   cruise-ready forward airspeed (~150-160 m/s) instead of stalling high,
+#   tightening smoothly to 4.5 deg as dynamic pressure builds and relaxing
+#   toward 0 deg during sliver tail-off.
+# - Pitch-up (nose above velocity): governed by real structural q*alpha load
+#   (q * alpha <= Q_ALPHA_MAX), allowing shallow GROUND launches to hold
+#   weight-supporting nose attitude at low speed while tightening at high q.
+_BOOST_MAX_AOA_DOWN_RAD = math.radians(10.5)
+_BOOST_Q_ALPHA_MAX_PA_RAD = 1800.0
+_BOOST_MAX_AOA_UP_LOW_Q_RAD = math.radians(16.0)
+_BOOST_MAX_AOA_HIGH_Q_RAD = math.radians(4.5)
 
 
 def _resolve_launch_mode(profile: "MissileProfile | None") -> LaunchMode:
@@ -87,10 +93,8 @@ def _resolve_launch_mode(profile: "MissileProfile | None") -> LaunchMode:
 
 class FlightSequencer:
     """
-    Sequences BOOST -> CRUISE for one missile.
-
-    Construct with the cruise turbofan (so the sequencer can hand off to it) and
-    a launch mode. Attach to MissileDynamics via its `sequencer=` argument.
+    Sequences BOOST -> CRUISE staging and physical configuration for one missile.
+    Attach to MissileDynamics via its `sequencer=` argument.
     """
 
     def __init__(
@@ -103,21 +107,6 @@ class FlightSequencer:
         coordinate: "CoordinateSystem | None" = None,
         trajectory: np.ndarray | None = None,
     ) -> None:
-        """
-        Args:
-            launch_mode: GROUND / SURFACE_VLS / SUBMARINE (sets initial pitch).
-                If None, taken from `profile.booster.launch_mode` when a profile
-                is given, else SURFACE_VLS.
-            cruise_heading_rad: azimuth (rad, clockwise from north) the boost
-                points toward; the missile leaves boost on this heading.
-            booster: optional SolidBooster. If None, built from the profile's
-                booster spec (SolidBooster(profile.booster)) when given, else a
-                default booster.
-            profile: optional MissileProfile to source the booster spec and the
-                default launch mode from (the data-in-profile pattern).
-            handoff_pitch_rad: pitch the schedule eases to by burnout, where the
-                cruise dynamics (velocity-derived attitude) takes over.
-        """
         if booster is None:
             booster = (SolidBooster(profile.booster) if profile is not None
                        else SolidBooster())
@@ -131,17 +120,13 @@ class FlightSequencer:
 
         self.stage = FlightStage.BOOST
         self._launch_pitch = _LAUNCH_PITCH[launch_mode]
-        self._elapsed = 0.0  # time since boost ignition, s
+        self.rail_length_m = _RAIL_LENGTH_M[launch_mode]
+        self._elapsed = 0.0              # time since boost ignition, s
+        self._post_sep_elapsed = 0.0     # time since booster separation, s
+        self._just_separated = False     # 1-tick edge flag at separation
 
-        # The pitch-over target is limited by what the booster can actually hold
-        # up (see _thrust_limited_pitchover): commanding a shallower attitude
-        # than thrust/weight can support makes the missile sink while still
-        # boosting. Floor the handoff pitch and widen the pitch-over altitude
-        # band accordingly so boost hands off to cruise climbing, never sinking.
         eff_handoff, eff_h_pitch = self._thrust_limited_pitchover(profile)
 
-        # Closed-loop boost guidance (missile.guidance): vertical pitch-over +
-        # lateral trajectory intercept. Replaces the old open-loop smoothstep.
         self.boost_guidance = BoostGuidance(
             specs=BoostGuidanceSpecs(
                 gamma_launch=self._launch_pitch,
@@ -160,58 +145,43 @@ class FlightSequencer:
         self, profile: "MissileProfile | None"
     ) -> tuple[float, float]:
         """
-        Size the boost pitch-over to the booster's actual thrust/weight.
-
-        Steady climb needs the vertical thrust component to at least carry the
-        weight, i.e. pitch >= asin(1 / (T/W)). A solid booster in this class runs
-        a fairly low T/W (~1.7-1.9), so a near-level handoff (a few degrees) is
-        physically unsupportable: as soon as the schedule pitches below the
-        weight-support angle the vertical thrust drops under gravity, climb rate
-        bleeds off, and the missile can sink into the ground before burnout.
-
-        Returns (gamma_handoff, H_pitch):
-            gamma_handoff : the requested handoff pitch, floored at the
-                            weight-support angle plus a small climb margin so
-                            boost hands off to cruise still climbing.
-            H_pitch       : the altitude band over which the pitch-over
-                            completes, modestly widened so the (steeper)
-                            pitch-over eases out rather than snapping to the
-                            handoff angle.
-
-        With no profile (booster mass known, airframe mass unknown) the requested
-        handoff and the default band are returned unchanged.
+        Size the boost pitch-over target to the booster's thrust-to-weight
+        ratio (accounting for mean burn mass and typical boost drag).
         """
         requested = self.handoff_pitch
         default_band = BoostGuidanceSpecs.H_pitch
         if profile is None:
             return requested, default_band
 
-        g0 = 9.80665
         spec = self.booster.spec
-        # Mean vehicle mass over the burn: airframe (+ cruise fuel, unburned
-        # during boost) plus the booster casing and, on average, half its
-        # propellant (propellant burns roughly linearly to zero).
         airframe = float(profile.detailed.mass_kg)
         mean_mass = airframe + spec.casing_mass_kg + 0.5 * spec.propellant_mass_kg
-        weight = mean_mass * g0
-        thrust = float(spec.booster_thrust_N)
+        weight = mean_mass * G0
+        # Account for ~1.1 kN average folded-body drag during late boost
+        eff_thrust = max(float(spec.booster_thrust_N) - 1100.0, 1.0)
 
-        if thrust <= weight:
-            # T/W <= 1: the booster cannot even hold weight at any pitch. Keep the
-            # schedule near-vertical (best effort) and let the widened band apply.
+        if eff_thrust <= weight:
             support_pitch = math.radians(80.0)
         else:
-            support_pitch = math.asin(weight / thrust)
+            # Equilibrium gravity-turn pitch angle where vertical thrust carries
+            # weight without forcing high angle-of-attack sag.
+            support_pitch = math.asin(min(1.0, weight / eff_thrust))
 
-        # Small positive reserve so the handoff climbs gently rather than sitting
-        # exactly neutral.
-        floor = support_pitch + math.radians(3.0)
+        if self.launch_mode == LaunchMode.GROUND:
+            # Shallow 45 deg launch starts at 0 m AGL with no vertical cushion:
+            # keep handoff above weight-support so the missile climbs cleanly
+            # away from terrain before sliver tail-off.
+            floor = support_pitch + math.radians(2.0)
+            band = default_band * 1.50
+        else:
+            # Vertical VLS / submarine launch gains ~300-500 m altitude first;
+            # pitching over slightly below steady-hover angle converts booster
+            # impulse into cruise-ready airspeed (~160-170 m/s, well above stall)
+            # at ~500 m AGL with a gentle +12..18 deg handoff climb.
+            floor = support_pitch * 0.78
+            band = default_band * 1.35
+
         gamma_handoff = max(requested, floor)
-
-        # Modestly widen the band so the (now steeper) pitch-over eases out
-        # toward the handoff instead of snapping to it; capped so the missile
-        # still pitches over well within the burn rather than climbing vertically.
-        band = default_band * 1.5
         return gamma_handoff, band
 
     # ------------------------------------------------------------------
@@ -221,39 +191,126 @@ class FlightSequencer:
     def is_boosting(self) -> bool:
         return self.stage == FlightStage.BOOST
 
-    def booster_thrust(self) -> float:
+    @property
+    def launch_pitch(self) -> float:
+        """Initial launch canister / rail pitch angle (rad)."""
+        return self._launch_pitch
+
+    @property
+    def wing_deploy(self) -> float:
+        """Wing & inlet-scoop deployment fraction in [0.0, 1.0]."""
+        if self.stage == FlightStage.BOOST:
+            return 0.0
+        if self._post_sep_elapsed >= _WING_DEPLOY_TIME_S:
+            return 1.0
+        u = max(0.0, self._post_sep_elapsed / _WING_DEPLOY_TIME_S)
+        s = u * u * (3.0 - 2.0 * u)
+        return 0.20 + 0.80 * s
+
+    @property
+    def time_since_separation(self) -> float:
+        """Seconds elapsed since booster jettison (0 while boosting)."""
+        return self._post_sep_elapsed
+
+    def consume_separation_event(self) -> bool:
+        """Return True on the single step immediately following separation."""
+        if self._just_separated:
+            self._just_separated = False
+            return True
+        return False
+
+    def booster_thrust(
+        self,
+        altitude_m: float = 0.0,
+        pressure_pa: float | None = None,
+    ) -> float:
         """Booster thrust this step (N); 0 outside the BOOST stage."""
-        return self.booster.thrust() if self.is_boosting else 0.0
+        if not self.is_boosting:
+            return 0.0
+        return self.booster.thrust(altitude_m=altitude_m, pressure_pa=pressure_pa)
 
     def attached_booster_mass(self) -> float:
         """Mass the booster still adds to the vehicle (kg); 0 after separation."""
         return self.booster.total_mass
 
-    def commanded_attitude(self, state: MissileState, dt: float) -> tuple[float, float, float] | None:
+    def commanded_attitude(
+        self,
+        state: MissileState,
+        dt: float,
+        *,
+        true_gamma_rad: float | None = None,
+        true_speed_ms: float | None = None,
+        dynamic_pressure_pa: float = 0.0,
+    ) -> tuple[float, float, float] | None:
         """
         Commanded (roll, pitch, yaw) during BOOST, else None.
 
-        Delegates to closed-loop BoostGuidance: an altitude-scheduled pitch-over
-        (vertical) plus pure-pursuit intercept of the planned route (lateral).
+        Delegates to closed-loop BoostGuidance, then enforces the physical
+        boost aerodynamic q*alpha / TVC AoA envelope around the actual flight-
+        path angle so pitch and flight-path angle remain physically aligned
+        even if the guidance law demands an aggressive pitch-over step.
         """
         if not self.is_boosting:
             return None
-        return self.boost_guidance.commanded_attitude(state, dt)
+
+        roll_cmd, pitch_cmd, yaw_cmd = self.boost_guidance.commanded_attitude(state, dt)
+
+        # Never pitch steeper than the initial launch rail angle
+        if pitch_cmd > self._launch_pitch:
+            pitch_cmd = self._launch_pitch
+
+        # Enforce physical q*alpha envelope once airborne at flying speed
+        if true_gamma_rad is not None and true_speed_ms is not None and true_speed_ms >= 15.0:
+            # Structural q*alpha upper bound on pitch-up AoA (loose at low q so
+            # shallow GROUND launches maintain climb thrust; tight at high q).
+            q_safe = max(dynamic_pressure_pa, 100.0)
+            aoa_up_q = _BOOST_Q_ALPHA_MAX_PA_RAD / q_safe
+            max_aoa_up = min(_BOOST_MAX_AOA_UP_LOW_Q_RAD, max(_BOOST_MAX_AOA_HIGH_Q_RAD, aoa_up_q))
+
+            q_frac = min(1.0, max(0.0, (dynamic_pressure_pa - 800.0) / 8000.0))
+            max_aoa_dn = (
+                _BOOST_MAX_AOA_DOWN_RAD * (1.0 - q_frac)
+                + _BOOST_MAX_AOA_HIGH_Q_RAD * q_frac
+            )
+
+            # During booster sliver tail-off (last ~15% of burn, ~2.2 s), thrust
+            # decays rapidly; smoothly transition to a zero-AoA gravity turn
+            # aligned with flight-path angle so the nose never pulls back up
+            # right before separation and enters cruise smoothly.
+            burn_t = float(self.booster.spec.burn_time_s)
+            if burn_t > 0.0:
+                tau = self._elapsed / burn_t
+                if tau > 0.85:
+                    u = min(1.0, (tau - 0.85) / 0.13)
+                    tail_scale = 1.0 - u * u * (3.0 - 2.0 * u)
+                    max_aoa_up *= tail_scale
+                    max_aoa_dn *= tail_scale
+
+            lo = true_gamma_rad - max_aoa_dn
+            hi = true_gamma_rad + max_aoa_up
+            if pitch_cmd < lo:
+                pitch_cmd = lo
+            elif pitch_cmd > hi:
+                pitch_cmd = hi
+
+        return (roll_cmd, pitch_cmd, yaw_cmd)
 
     # ------------------------------------------------------------------
     # Advance (mutating; called once per step after integration)
     # ------------------------------------------------------------------
     def advance(self, dt: float) -> None:
         """
-        Step the boost: burn propellant and the schedule clock; on burnout,
-        jettison the booster and transition to CRUISE.
+        Step the boost clock, burn propellant, jettison booster at burnout,
+        and advance post-separation wing deployment in CRUISE.
         """
-        if self.stage != FlightStage.BOOST:
-            return
+        if self.stage == FlightStage.BOOST:
+            self._elapsed += dt
+            self.booster.consume(dt)
 
-        self._elapsed += dt
-        self.booster.consume(dt)
-
-        if self.booster.is_burnt_out or self._elapsed >= self.booster.spec.burn_time_s:
-            self.booster.separate()
-            self.stage = FlightStage.CRUISE
+            if self.booster.is_burnt_out or self._elapsed >= self.booster.spec.burn_time_s:
+                self.booster.separate()
+                self.stage = FlightStage.CRUISE
+                self._post_sep_elapsed = 0.0
+                self._just_separated = True
+        else:
+            self._post_sep_elapsed += dt
